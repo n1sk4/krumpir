@@ -26,13 +26,14 @@ F1 Load│F2 Monitor
 cd runner && <build>/runner/krumpir serve     # in the directory with scenarios/ and fmus/
 <build>/clients/tui/krumpir-tui               # connects to 127.0.0.1:7700
 krumpir-tui 192.168.1.20:7700                 # a runner on the Pi (serve 0.0.0.0:7700 there)
+krumpir-tui 127.0.0.1:7700 192.168.1.20:7700  # several runners, a card each
 krumpir-tui --repo ~/krumpir                  # where controllers/ is (default: found upwards)
 ```
 
 | Key | |
 |-----|-|
 | F1 / F2 | Load / Monitor tab (or click the tab) |
-| up / down | (the cards, both tabs) the runner or a controller |
+| up / down | (the cards, both tabs) a runner or a controller |
 | Tab, arrows | move between the cards, fields and lists |
 | Enter | on a file: load it (as edited); in the path: open that file |
 | up / down | (Load, the form) the next or previous field; space ticks a box, Enter opens a list |
@@ -59,8 +60,9 @@ krumpir-tui --repo ~/krumpir                  # where controllers/ is (default: 
 | Esc | close a dialog |
 | F10, Ctrl+C | quit |
 
-Both tabs have a card per target on the left: the runner, then each controller of the repository
-(green while its link is up; several can be connected at once).
+Both tabs have a card per target on the left: the runners (`Runner`, or `Runner 1`, `Runner 2`, ...
+when several are given), then each controller of the repository (green while its link is up;
+several can be connected at once). The status bar shows the runner picked last.
 
 - **Load** (runner) lists `scenarios/*.toml` and `fmus/*.fmu` on the runner and shows the
   selected file as a form: a scenario as written, an FMU as the starter scenario `krumpir init`
@@ -94,8 +96,8 @@ Both tabs have a card per target on the left: the runner, then each controller o
   200 000 samples per variable on the runner (300 000 on a controller), oldest dropped, also
   while frozen; a reset or a new load starts the history again and the plot follows.
 - **Export** (`e`, runner and controllers) writes what is plotted, in the window shown (`0` first
-  for the whole history), at full resolution to `krumpir-<runner or controller>-YYYYMMDD-HHMMSS.csv`
-  in the directory the TUI was started in (`-2`, `-3`, ... rather than over a file). It is the
+  for the whole history), at full resolution to `krumpir-<card>-YYYYMMDD-HHMMSS.csv` (a runner's
+  card lowercased: `runner`, `runner-2`) in the directory the TUI was started in (`-2`, `-3`, ... rather than over a file). It is the
   history the TUI holds, so it works disconnected too, but a long fast run gives only its newest
   samples (the limit above). Columns `t,<name>,...`, one row per distinct t, numbers `%.17g`; a
   signal without a sample at that t (polled ones have their own times) is an empty cell, never

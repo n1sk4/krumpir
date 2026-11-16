@@ -114,6 +114,7 @@ public:
   void export_csv(std::vector<std::string> names, double t0, double t1);
   // Series copied already (series[k] is names[k]'s, sorted by t), as the other export writes them.
   void export_csv(std::vector<std::string> names, std::vector<std::vector<Sample>> series);
+  std::string export_stem = "runner"; // the start of an export's file name; set before exporting
 
 private:
   void post(std::function<void()> job);

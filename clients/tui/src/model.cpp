@@ -729,14 +729,16 @@ void Model::signal(json stimulus)
 
 void Model::export_csv(std::vector<std::string> names, double t0, double t1)
 {
-  post([this, names, t0, t1] {
-    event(write_csv_file(mu_, snap_.history, names, t0, t1, "runner", ""));
+  post([this, names, t0, t1, stem = export_stem] {
+    event(write_csv_file(mu_, snap_.history, names, t0, t1, stem, ""));
   });
 }
 
 void Model::export_csv(std::vector<std::string> names, std::vector<std::vector<Sample>> series)
 {
-  post([this, names, series] { event(write_csv_file(names, series, "runner", "")); });
+  post([this, names, series, stem = export_stem] {
+    event(write_csv_file(names, series, stem, ""));
+  });
 }
 
 void Model::do_reset()

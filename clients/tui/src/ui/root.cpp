@@ -1,3 +1,4 @@
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -97,9 +98,12 @@ Element StatusBar(const Snapshot &v)
 }
 
 // The targets as vertical tabs: one card each, the name green while connected.
-Component Cards(Model &m, const Controllers &ecus, int *selected)
+Component Cards(const Runners &runners, const Controllers &ecus, int *selected)
 {
-  auto names = std::make_shared<std::vector<std::string>>(1, "Runner");
+  auto names = std::make_shared<std::vector<std::string>>();
+  for (const auto &r : runners) {
+    names->push_back(r.first);
+  }
   for (const auto &e : ecus) {
     names->push_back(e.first);
   }
@@ -108,10 +112,12 @@ Component Cards(Model &m, const Controllers &ecus, int *selected)
   opt.entries = names.get();
   opt.selected = selected;
   opt.focused_entry = selected; // shared by the Load and Monitor cards
-  opt.entries_option.transform = [names, &m, ecus](const EntryState &e) {
-    const bool up = e.index == 0 ? m.view([](const Snapshot &v) { return v.connected; })
-                                 : ecus[static_cast<std::size_t>(e.index - 1)].second->view(
-                                       [](const EcuSnapshot &v) { return v.connected; });
+  opt.entries_option.transform = [names, runners, ecus](const EntryState &e) {
+    const auto i = static_cast<std::size_t>(e.index);
+    const bool up = i < runners.size()
+                        ? runners[i].second->view([](const Snapshot &v) { return v.connected; })
+                        : ecus[i - runners.size()].second->view(
+                              [](const EcuSnapshot &v) { return v.connected; });
     return text(Fit(e.label, kWidth)) | color(up ? Color::Green : Color::GrayDark) |
            (e.active ? bold : nothing) | (e.focused ? inverted : nothing) |
            size(WIDTH, EQUAL, kWidth) | (e.active ? borderHeavy : borderLight);
@@ -136,11 +142,13 @@ Component WithCards(Component cards, Components pages, int *selected, bool keys)
 
 } // namespace
 
-Component Root(Model &m, Controllers ecus, std::string address, std::function<void()> quit)
+Component Root(Runners runners, Controllers ecus, std::vector<std::string> addresses,
+               std::function<void()> quit)
 {
   struct State {
     int tab = 0;
-    int target = 0; // 0: the runner, then the controllers
+    int target = 0; // the runners, then the controllers
+    int runner = 0; // in the status bar: the runner picked last
     int focus = 1;  // the tab's content, not the tab bar
     std::vector<std::string> names{"F1 Load", "F2 Monitor"};
     std::string keys[2][2] = {
@@ -154,22 +162,37 @@ Component Root(Model &m, Controllers ecus, std::string address, std::function<vo
   auto s = std::make_shared<State>();
 
   auto pane = std::make_shared<MonitorLayout>(); // one variables pane size for every Monitor page
-  Components load{LoadTab(m, std::move(address), [s] { s->tab = 1; })},
-      monitor{MonitorTab(m, ecus, pane)};
+  Components load, monitor;
+  for (std::size_t i = 0; i < runners.size(); i++) {
+    Model &m = *runners[i].second;
+    std::string stem = runners[i].first; // its exports: "runner", "runner-2"
+    for (char &c : stem) {
+      c = c == ' ' ? '-' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    m.export_stem = stem;
+    load.push_back(LoadTab(m, addresses[i], [s] { s->tab = 1; }));
+    monitor.push_back(MonitorTab(m, ecus, pane));
+  }
   for (const auto &e : ecus) {
     load.push_back(ControllerSetup(*e.second));
     monitor.push_back(ControllerMonitor(*e.second, pane));
   }
   // One entry per tab: the F-key, the title in s->names, the component here.
-  auto tabs = Container::Tab({WithCards(Cards(m, ecus, &s->target), load, &s->target, false),
-                              WithCards(Cards(m, ecus, &s->target), monitor, &s->target, true)},
-                             &s->tab);
+  auto tabs =
+      Container::Tab({WithCards(Cards(runners, ecus, &s->target), load, &s->target, false),
+                      WithCards(Cards(runners, ecus, &s->target), monitor, &s->target, true)},
+                     &s->tab);
   auto bar = Toggle(&s->names, &s->tab);
   auto layout = Container::Vertical({bar, tabs}, &s->focus);
 
-  auto root = Renderer(layout, [&m, s, bar, tabs] {
-    return vbox({m.view(StatusBar), separator(), bar->Render(), separator(), tabs->Render() | flex,
-                 separator(), text(s->keys[s->tab][s->target > 0 ? 1 : 0]) | dim});
+  auto root = Renderer(layout, [runners, s, bar, tabs] {
+    const int n = static_cast<int>(runners.size());
+    if (s->target < n) {
+      s->runner = s->target;
+    }
+    return vbox({runners[static_cast<std::size_t>(s->runner)].second->view(StatusBar), separator(),
+                 bar->Render(), separator(), tabs->Render() | flex, separator(),
+                 text(s->keys[s->tab][s->target < n ? 0 : 1]) | dim});
   });
   return CatchEvent(root, [s, quit](const Event &e) {
     if (e == Event::F1 || e == Event::F2) {

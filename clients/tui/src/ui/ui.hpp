@@ -21,11 +21,15 @@ namespace krumpir::ui
 
 // The controllers of the repo, by name, one model each.
 using Controllers = std::vector<std::pair<std::string, EcuModel *>>;
+// The runners, by card name ("Runner", or "Runner 1", "Runner 2", ...), one model each.
+using Runners = std::vector<std::pair<std::string, Model *>>;
 
 // The frame: status bar, F-key tabs, the active tab, key bar. Adding a tab = one line in root.cpp.
-// Load and Monitor have a card per target on the left (the runner, then each controller); the
-// card picked is the same in both.
-ftxui::Component Root(Model &m, Controllers ecus, std::string address, std::function<void()> quit);
+// Load and Monitor have a card per target on the left (the runners, then each controller); the
+// card picked is the same in both. The status bar is the runner picked last. addresses: one per
+// runner, for its Load tab.
+ftxui::Component Root(Runners runners, Controllers ecus, std::vector<std::string> addresses,
+                      std::function<void()> quit);
 
 // F1: connect, pick a scenario or FMU on the runner, edit it as a form, check, save, load it.
 ftxui::Component LoadTab(Model &m, std::string address, std::function<void()> on_loaded);

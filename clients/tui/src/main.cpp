@@ -31,19 +31,23 @@ static std::string find_repo(fs::path from)
 
 int main(int argc, char **argv)
 {
-  std::string address = "127.0.0.1:7700", repo;
+  std::vector<std::string> addresses;
+  std::string repo;
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--repo") == 0 && i + 1 < argc) {
       repo = argv[++i];
     } else if (argv[i][0] != '-') {
-      address = argv[i];
+      addresses.emplace_back(argv[i]);
     } else {
-      std::printf("usage: krumpir-tui [host:port] [--repo DIR]\n"
-                  "  host:port  a `krumpir serve` (default 127.0.0.1:7700)\n"
+      std::printf("usage: krumpir-tui [host:port ...] [--repo DIR]\n"
+                  "  host:port  a `krumpir serve`, a card each (default one, 127.0.0.1:7700)\n"
                   "  --repo     the krumpir checkout with controllers/ (default: found upwards\n"
                   "             from the current folder, then from the program's)\n");
       return std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0 ? 0 : 2;
     }
+  }
+  if (addresses.empty()) {
+    addresses.emplace_back("127.0.0.1:7700");
   }
   if (repo.empty()) {
     repo = find_repo(fs::current_path());
@@ -59,8 +63,16 @@ int main(int argc, char **argv)
   auto app = ftxui::App::Fullscreen();
   auto redraw = [&app] { app.PostEvent(ftxui::Event::Custom); };
   // Declared after the app, so they are destroyed first: their workers post redraws to the app.
-  krumpir::Model model(redraw);
-  model.connect(address);
+  // ponytail: the runners are fixed at start; each card's address box can point it elsewhere.
+  std::vector<std::unique_ptr<krumpir::Model>> models;
+  krumpir::ui::Runners runners;
+  for (const auto &a : addresses) {
+    models.push_back(std::make_unique<krumpir::Model>(redraw));
+    models.back()->connect(a);
+    runners.emplace_back(addresses.size() == 1 ? "Runner"
+                                               : "Runner " + std::to_string(models.size()),
+                         models.back().get());
+  }
   std::vector<std::unique_ptr<krumpir::EcuModel>> ecus; // one link per controller
   krumpir::ui::Controllers cards;
   for (const auto &c : krumpir::find_controllers(repo)) {
@@ -69,6 +81,6 @@ int main(int argc, char **argv)
     ecus.back()->open(c.dir);
     cards.emplace_back(c.name, ecus.back().get());
   }
-  app.Loop(krumpir::ui::Root(model, cards, address, app.ExitLoopClosure()));
+  app.Loop(krumpir::ui::Root(runners, cards, addresses, app.ExitLoopClosure()));
   return 0;
 }

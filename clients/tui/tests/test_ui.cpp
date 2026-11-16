@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include <doctest/doctest.h>
 
@@ -195,11 +196,33 @@ struct Rig {
 
   Rig()
   {
-    root = krumpir::ui::Root(m, {{"Motor", &ecu}}, "127.0.0.1:1", [] {});
+    root = krumpir::ui::Root({{"Runner", &m}}, {{"Motor", &ecu}}, {"127.0.0.1:1"}, [] {});
   }
 };
 
 } // namespace
+
+TEST_CASE("ui root: two runners have a card and a page each, on their own model")
+{
+  krumpir::Model a{[] {}, 10ms}, b{[] {}, 10ms};
+  b.connect("127.0.0.1:1"); // refused, but the address is in its snapshot
+  for (int i = 0; i < 200 && b.view([](const krumpir::Snapshot &v) { return v.address; }).empty();
+       i++) {
+    std::this_thread::sleep_for(10ms);
+  }
+  auto root = krumpir::ui::Root({{"Runner 1", &a}, {"Runner 2", &b}}, {}, {"a:1", "b:1"}, [] {});
+  Screen s = draw(root, 130, 36);
+  CHECK(has(s, "Runner 1"));
+  CHECK(has(s, "Runner 2"));
+  CHECK(has(s, "runner -"));
+  CHECK(has(s, "a:1"));
+  root->OnEvent(Event::ArrowDown); // the second runner's card
+  s = draw(root, 130, 36);
+  CHECK(has(s, "runner 127.0.0.1:1"));
+  CHECK(has(s, "b:1"));
+  CHECK(a.export_stem == "runner-1");
+  CHECK(b.export_stem == "runner-2");
+}
 
 TEST_CASE("ui root: the Monitor tab has the cards, the variables and the plot")
 {

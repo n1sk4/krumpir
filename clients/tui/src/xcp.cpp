@@ -198,8 +198,10 @@ struct Ecu::Impl {
       std::error_code ignored;
       sock.cancel(ignored);
       io.restart();
-      io.run(); // the cancelled handler
-      return 0;
+      io.run(); // the cancelled handler, or one a datagram completed just before the cancel
+      if (ec == asio::error::operation_aborted) {
+        return 0;
+      }
     }
     if (ec) {
       drop();

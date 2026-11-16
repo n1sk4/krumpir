@@ -582,10 +582,12 @@ TEST_CASE("ecu model: the origin of the history and the DAQ anchor")
     CHECK(origin >= before);
     CHECK(origin <= steady_s());
 
-    // One packet at a time, so each carries its own number; a lost one is not waited for
+    // One packet at a time, so each carries its own number; none may be lost (a datagram that
+    // completed as a receive timed out used to be thrown away)
     const auto start = std::chrono::steady_clock::now();
     std::vector<std::uint32_t> ts;
-    for (int k = 0, got = 0; got < 30 && k < 300; k++) {
+    int k = 0, got = 0;
+    for (; got < 30 && k < 300; k++) {
       fake.set<float>(0x3000, static_cast<float>(k));
       ts.push_back(static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                   std::chrono::steady_clock::now() - start)
@@ -603,6 +605,7 @@ TEST_CASE("ecu model: the origin of the history and the DAQ anchor")
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1 + k % 7));
     }
+    CHECK(got == k);
     m.view([&](const EcuSnapshot &s) {
       const auto &h = s.history.at("s_loop.temp");
       CHECK(h.size() >= 2);

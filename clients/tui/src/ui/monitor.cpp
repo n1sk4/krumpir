@@ -79,15 +79,19 @@ std::string Unmerged(const Snapshot &v)
 
 } // namespace
 
-Component MonitorTab(Model &m, Controllers ecus, std::shared_ptr<MonitorLayout> lay)
+Component MonitorTab(Model &m, Controllers ecus, std::shared_ptr<MonitorLayout> lay,
+                     std::shared_ptr<Settings> settings, std::string card)
 {
+  if (!settings) {
+    settings = std::make_shared<Settings>();
+  }
   struct State {
     std::vector<std::string> rows;
     int selected = 0;
     std::set<std::string> checked; // plotted; none: the selected one
     bool single = false;           // checked ones in one graph instead of one graph each
     PlotState plot;                // zoom, freeze, cursors
-    Variable sel;                 // the selected row, as last rendered
+    Variable sel;                  // the selected row, as last rendered
     std::string hint;              // one-line feedback under the header
     TimeWindow win{NAN, NAN};      // what the last frame showed, for e
 
@@ -112,6 +116,8 @@ Component MonitorTab(Model &m, Controllers ecus, std::shared_ptr<MonitorLayout> 
     int value_cursor = 0, field_cursor[4] = {}; // at the end of the filled-in text
   };
   auto s = std::make_shared<State>();
+  s->checked = settings->checked[card];
+  s->single = settings->single[card];
   for (const auto &p : presets()) {
     s->kinds.push_back(p.name);
   }
@@ -433,10 +439,12 @@ Component MonitorTab(Model &m, Controllers ecus, std::shared_ptr<MonitorLayout> 
       if (!s->checked.erase(s->sel.name)) {
         s->checked.insert(s->sel.name);
       }
+      settings->checked[card] = s->checked;
     } else if (e == Event::Character('c')) {
       s->checked.clear();
+      settings->checked[card] = s->checked;
     } else if (e == Event::Character('m')) {
-      s->single = !s->single;
+      settings->single[card] = s->single = !s->single;
     } else if (e == Event::Character('e')) {
       export_plotted();
     } else if (e == Event::Character('{') || e == Event::Character('}')) {

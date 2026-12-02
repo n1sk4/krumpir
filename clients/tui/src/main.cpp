@@ -40,11 +40,20 @@ int main(int argc, char **argv)
       addresses.emplace_back(argv[i]);
     } else {
       std::printf("usage: krumpir-tui [host:port ...] [--repo DIR]\n"
-                  "  host:port  a `krumpir serve`, a card each (default one, 127.0.0.1:7700)\n"
+                  "  host:port  a `krumpir serve`, a card each (default: those of the last\n"
+                  "             session, else one, 127.0.0.1:7700)\n"
                   "  --repo     the krumpir checkout with controllers/ (default: found upwards\n"
                   "             from the current folder, then from the program's)\n");
       return std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0 ? 0 : 2;
     }
+  }
+  // Read at start, written on quit. A broken file is not fatal and not written over until then.
+  const std::string path = krumpir::settings_path();
+  std::string broken;
+  auto settings = std::make_shared<krumpir::Settings>(
+      path.empty() ? krumpir::Settings{} : krumpir::load_settings(path, &broken));
+  if (addresses.empty()) {
+    addresses = settings->runners;
   }
   if (addresses.empty()) {
     addresses.emplace_back("127.0.0.1:7700");
@@ -81,6 +90,18 @@ int main(int argc, char **argv)
     ecus.back()->open(c.dir);
     cards.emplace_back(c.name, ecus.back().get());
   }
-  app.Loop(krumpir::ui::Root(runners, cards, addresses, app.ExitLoopClosure()));
+  app.Loop(krumpir::ui::Root(runners, cards, addresses, app.ExitLoopClosure(), settings));
+
+  // The runners as they are now: each card's address box may have pointed it elsewhere.
+  settings->runners.clear();
+  for (const auto &m : models) {
+    settings->runners.push_back(m->view([](const krumpir::Snapshot &v) { return v.address; }));
+  }
+  if (!broken.empty()) {
+    std::fprintf(stderr, "krumpir-tui: %s\n", broken.c_str());
+  }
+  if (!path.empty() && !krumpir::save_settings(path, *settings)) {
+    std::fprintf(stderr, "krumpir-tui: cannot write %s\n", path.c_str());
+  }
   return 0;
 }

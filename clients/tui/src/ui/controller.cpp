@@ -41,10 +41,11 @@ Element Link(const EcuSnapshot &v)
 
 } // namespace
 
-Component ControllerSetup(EcuModel &ecu)
+Component ControllerSetup(EcuModel &ecu, std::shared_ptr<Settings> settings, std::string card)
 {
   struct State {
     std::string address, opened; // opened: dir of the controller the grid was built for
+    std::string a2l;             // the A2L's address: not remembered, it is the default
     std::vector<CalParam> params;
     std::vector<std::string> edit, base; // typed text, and the text it started from
     std::vector<int> cursor;
@@ -53,7 +54,10 @@ Component ControllerSetup(EcuModel &ecu)
   };
   auto s = std::make_shared<State>();
 
-  auto connect = [&ecu, s] { ecu.connect(s->address); };
+  auto connect = [&ecu, s, settings, card] {
+    settings->controllers[card].address = s->address == s->a2l ? "" : s->address;
+    ecu.connect(s->address);
+  };
   auto write = [&ecu, s] {
     s->hint.clear();
     int sent = 0;
@@ -122,7 +126,11 @@ Component ControllerSetup(EcuModel &ecu)
     ecu.view([&](const EcuSnapshot &v) {
       if (v.selected != s->opened) {
         s->opened = v.selected;
-        s->address = v.address;
+        s->a2l = v.address;
+        const auto it = settings->controllers.find(card);
+        s->address = it != settings->controllers.end() && !it->second.address.empty()
+                         ? it->second.address
+                         : v.address;
         rebuild(v.params);
       }
       for (std::size_t i = 0; i < s->params.size() && i < v.params.size(); i++) {
@@ -173,7 +181,8 @@ Component ControllerSetup(EcuModel &ecu)
   });
 }
 
-Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay)
+Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay,
+                            std::shared_ptr<Settings> settings, std::string card)
 {
   struct State {
     std::string filter;
@@ -183,9 +192,10 @@ Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay)
     int selected = 0;
     int row = 1; // focus in the signals pane: starts on the list, so the keys work
     bool single = false;
-    PlotState plot; // zoom, freeze, cursors
+    PlotState plot;   // zoom, freeze, cursors
     std::string hint; // one-line feedback under the header
     bool connected = false;
+    bool restored = false; // the signals checked last time are asked for, once
     // What the last frame plotted, for e
     std::vector<std::string> plotted;
     TimeWindow win{NAN, NAN};
@@ -199,6 +209,7 @@ Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay)
     int value_cursor = 0, write_row = 0;
   };
   auto s = std::make_shared<State>();
+  s->single = settings->single[card];
 
   auto fill = [s] { // the picked parameter's current value as the starting text
     if (s->param >= 0 && s->param < static_cast<int>(s->writable.size())) {
@@ -236,8 +247,9 @@ Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay)
     s->show_write = false;
   };
   auto close = [s] { s->show_write = false; };
+  auto mode = [s, settings, card] { settings->single[card] = s->single = !s->single; };
 
-  auto toggle = [&ecu, s] {
+  auto toggle = [&ecu, s, settings, card] {
     if (s->selected < 0 || s->selected >= static_cast<int>(s->names.size())) {
       return;
     }
@@ -252,6 +264,7 @@ Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay)
     s->fallback.clear(); // what is left is the user's choice
     s->sent.clear();
     ecu.watch(w);
+    settings->controllers[card].watched = w;
   };
 
   auto start = Button("Start", [&ecu] { ecu.request("start"); }, ButtonOption::Ascii());
@@ -278,7 +291,18 @@ Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay)
     Element header, events;
     PlotData data;
     bool want_fallback = false;
+    std::vector<std::string> restore; // those of the remembered signals this controller has
     ecu.view([&](const EcuSnapshot &v) {
+      const auto it = settings->controllers.find(card);
+      if (!s->restored && !v.measurements.empty() && it != settings->controllers.end()) {
+        for (const auto &name : it->second.watched) {
+          if (std::find(v.measurements.begin(), v.measurements.end(), name) !=
+              v.measurements.end()) {
+            restore.push_back(name);
+          }
+        }
+      }
+      s->restored = s->restored || !v.measurements.empty();
       const bool only_fallback =
           !s->fallback.empty() && v.watched.size() == 1 && v.watched[0] == s->fallback;
       s->watched = only_fallback ? std::vector<std::string>{} : v.watched;
@@ -330,8 +354,12 @@ Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay)
       events = EventsPane(v.events);
       return 0;
     });
-    // None checked: plot the selected one, as the runner does (outside the view: watch locks).
-    if (!want_fallback) {
+    // The signals checked last time, asked for before any connect (a connect keeps the list it
+    // finds). None checked: plot the selected one, as the runner does (outside the view: watch
+    // locks).
+    if (!restore.empty()) {
+      ecu.watch(restore);
+    } else if (!want_fallback) {
       s->fallback.clear();
       s->sent.clear();
     } else if (!s->names.empty() && s->sent != s->names[static_cast<std::size_t>(s->selected)]) {
@@ -381,7 +409,7 @@ Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay)
       });
 
   return CatchEvent(Modal(view, write_dialog, &s->show_write),
-                    [&ecu, s, split, filter, toggle, open_write, close](const Event &e) {
+                    [&ecu, s, split, filter, toggle, open_write, close, mode](const Event &e) {
                       if (s->show_write) { // the dialog gets the keys
                         return EscapeCloses(e, close);
                       }
@@ -412,7 +440,7 @@ Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay)
                       } else if (e == Event::Character(' ')) {
                         toggle();
                       } else if (e == Event::Character('m')) {
-                        s->single = !s->single;
+                        mode();
                       } else if (e == Event::Character('e')) {
                         ecu.export_csv(s->plotted, s->win.t0, s->win.t1);
                       } else {

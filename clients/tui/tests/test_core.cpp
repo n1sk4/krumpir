@@ -17,69 +17,14 @@
 #include <sstream>
 #include <thread>
 
+#include "fake_server.hpp"
 #include "model.hpp"
 #include "service.hpp"
+#include "settings.hpp"
 
 using asio::ip::tcp;
 using krumpir::json;
 using namespace std::chrono_literals;
-
-// Answers connections one at a time, line by line, with `reply(request)`; a null reply sends
-// nothing. With `drop` set, the next request closes the connection instead (and clears it).
-class FakeServer
-{
-public:
-  std::atomic<int> accepted{0};
-  std::atomic<bool> drop{false};
-
-  explicit FakeServer(std::function<json(const json &)> reply)
-      : acceptor_(io_, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)),
-        thread_([this, reply] {
-          for (;;) {
-            std::error_code ec;
-            tcp::socket sock(io_);
-            acceptor_.accept(sock, ec);
-            if (ec || done_) {
-              break;
-            }
-            accepted++;
-            asio::streambuf buf;
-            while (!ec) {
-              std::size_t n = asio::read_until(sock, buf, '\n', ec);
-              if (ec || drop.exchange(false)) {
-                break;
-              }
-              std::string line(asio::buffers_begin(buf.data()),
-                               asio::buffers_begin(buf.data()) + static_cast<std::ptrdiff_t>(n));
-              buf.consume(n);
-              json r = reply(json::parse(line));
-              if (!r.is_null()) {
-                asio::write(sock, asio::buffer(r.dump() + "\n"), ec);
-              }
-            }
-          }
-        })
-  {
-  }
-  ~FakeServer()
-  {
-    done_ = true;
-    std::error_code ec;
-    tcp::socket wake(io_); // out of accept
-    wake.connect(acceptor_.local_endpoint(), ec);
-    thread_.join();
-  }
-  std::string address() const
-  {
-    return "127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port());
-  }
-
-private:
-  std::atomic<bool> done_{false};
-  asio::io_context io_;
-  tcp::acceptor acceptor_;
-  std::thread thread_;
-};
 
 TEST_CASE("service: request, reply, refusal, closed connection")
 {
@@ -126,6 +71,37 @@ TEST_CASE("service: a refusal's code; busy closes the link")
   CHECK(svc.is_open());
   CHECK(code("info") == "busy");
   CHECK_FALSE(svc.is_open());
+}
+
+TEST_CASE("explain: every code says what it means; an unknown one gives the runner's text")
+{
+  using krumpir::explain;
+  using krumpir::ServiceError;
+  const std::pair<const char *, const char *> codes[] = {
+      {"bad_request", "did not take the request"},
+      {"not_found", "has no such"},
+      {"not_writable", "cannot be written"},
+      {"bad_scenario", "does not parse"},
+      {"exists", "replace it if it exists"},
+      {"limit", "over a limit"},
+      {"timeout", "did not answer"},
+      {"fault", "returned an error"},
+      {"internal", "failed inside"},
+      {"busy", "another client"},
+  };
+  for (const auto &[code, says] : codes) {
+    const std::string line = explain(ServiceError("why", code), "LOADED");
+    CHECK_MESSAGE(line.find(says) != std::string::npos, code, ": ", line);
+    CHECK_MESSAGE(line.find("(why)") != std::string::npos, code, ": ", line);
+  }
+  CHECK(explain(ServiceError("x", "bad_state"), "RUNNING") ==
+        "not while the run is RUNNING: stop it first (x)");
+  CHECK(explain(ServiceError("x", "bad_state"), "IDLE").find("load a scenario first") !=
+        std::string::npos);
+  CHECK(explain(ServiceError("another client is connected", "busy"), "") ==
+        "another client is connected: disconnect it first");
+  CHECK(explain(ServiceError("as it is", "new_code"), "IDLE") == "as it is");
+  CHECK(explain(ServiceError("as it is"), "IDLE") == "as it is");
 }
 
 TEST_CASE("service: a reply that never comes times out and closes")
@@ -371,6 +347,138 @@ TEST_CASE("model: a second start frees the first capture; a refusal of that is i
   }
   CHECK(ops == std::vector<std::string>{"capture_start", "start", "capture_free", "capture_start",
                                         "start"});
+}
+
+// Capture 3 holds three rows and is fetched two at a time: two pages, the second FINISHED, one
+// more fetch and no more. Capture 4 the runner forgets after one row. The third is refused.
+TEST_CASE("model: armed captures are fetched in pages until finished, freed, or lost")
+{
+  std::mutex mu;
+  std::vector<json> seen;
+  int next_id = 3, fetches3 = 0;
+  bool forgot4 = false;
+  const json rows3 = {{0.1, 1.0}, {0.2, 2.0}, {0.3, 3.0}};
+  FakeServer srv([&](const json &req) -> json {
+    std::lock_guard<std::mutex> lock(mu);
+    seen.push_back(req);
+    const std::string op = req["op"];
+    json ok = {{"ok", true},
+               {"state", "RUNNING"},
+               {"fault", ""},
+               {"t", 1.0},
+               {"scenarios", json::array()},
+               {"fmus", json::array()},
+               {"variables", json::array()}};
+    if (op == "capture_start") {
+      if (next_id == 5) {
+        return {{"ok", false}, {"code", "limit"}, {"error", "too many captures"}};
+      }
+      ok["id"] = next_id++;
+    } else if (op == "capture_fetch" && req["id"] == 3) {
+      fetches3++;
+      const std::size_t from = req["from"], to = std::min<std::size_t>(from + 2, 3);
+      ok["names"] = {"t", "x"};
+      ok["rows"] = json(rows3.begin() + static_cast<std::ptrdiff_t>(from),
+                        rows3.begin() + static_cast<std::ptrdiff_t>(to));
+      ok["capture_state"] = to == 3 ? "FINISHED" : "RUNNING";
+    } else if (op == "capture_fetch") {
+      if (forgot4) {
+        return {{"ok", false}, {"code", "not_found"}, {"error", "no capture 4"}};
+      }
+      forgot4 = true;
+      ok["names"] = {"t", "x", "y"};
+      ok["rows"] = {{0.5, 5.0, 6.0}};
+      ok["capture_state"] = "RUNNING";
+    } else if (op == "reset") {
+      ok["summary"] = {{"steps", 10}};
+    }
+    return ok;
+  });
+  krumpir::Model m([] {}, 10ms);
+  auto until = [&](const std::function<bool(const krumpir::Snapshot &)> &cond) {
+    for (int i = 0; i < 300; i++) {
+      if (m.view(cond)) {
+        return true;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    return false;
+  };
+  auto find = [](const krumpir::Snapshot &v, int id) -> const krumpir::Capture * {
+    for (const auto &c : v.captures) {
+      if (c.id == id) {
+        return &c;
+      }
+    }
+    return nullptr;
+  };
+  const json trigger = {{"var", "x"}, {"op", ">"}, {"value", 1}};
+  m.connect(srv.address());
+  m.arm({"x"}, trigger, nullptr, 2.0);
+  REQUIRE(until([&](const krumpir::Snapshot &v) {
+    const auto *c = find(v, 3);
+    return c && c->state == "FINISHED";
+  }));
+  std::this_thread::sleep_for(100ms); // polls that must not fetch it again
+  m.view([&](const krumpir::Snapshot &v) {
+    const auto &c = *find(v, 3);
+    CHECK(c.rows_held == 3);
+    CHECK(c.vars == std::vector<std::string>{"x"});
+    CHECK(c.start == trigger);
+    CHECK(c.stop.is_null());
+    REQUIRE(c.history.count("x") == 1);
+    const auto &x = c.history.at("x");
+    REQUIRE(x.size() == 3);
+    CHECK(x.back().t == 0.3);
+    CHECK(x.back().v == 3.0);
+    CHECK(v.history.empty()); // not the live plot's
+    return 0;
+  });
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    CHECK(fetches3 == 3);
+    const auto armed = std::find_if(seen.begin(), seen.end(),
+                                    [](const json &r) { return r["op"] == "capture_start"; });
+    REQUIRE(armed != seen.end());
+    CHECK((*armed)["vars"] == json{"x"});
+    CHECK((*armed)["start"] == trigger);
+    CHECK((*armed)["duration"] == 2.0);
+    CHECK_FALSE(armed->contains("stop"));
+  }
+  m.free_capture(0, 3);
+  m.arm({}, nullptr, nullptr, 0);
+  REQUIRE(until([&](const krumpir::Snapshot &v) {
+    const auto *c = find(v, 4);
+    return !find(v, 3) && c && c->state == "lost";
+  }));
+  m.arm({}, nullptr, nullptr, 0);
+  REQUIRE(until([](const krumpir::Snapshot &v) {
+    return std::any_of(v.events.begin(), v.events.end(), [](const std::string &e) {
+      return e.find("capture not armed") != std::string::npos &&
+             e.find("counts as one") != std::string::npos;
+    });
+  }));
+  m.view([&](const krumpir::Snapshot &v) {
+    CHECK(v.captures.size() == 1);
+    const auto &c = *find(v, 4);
+    CHECK(c.vars == std::vector<std::string>{"x", "y"}); // named by the first fetch
+    CHECK(c.history.at("y").at(0).v == 6.0);             // the rows of a lost one are kept
+    return 0;
+  });
+  m.reset(); // the runner frees them all: one with rows stays, "freed"
+  REQUIRE(until([&](const krumpir::Snapshot &v) {
+    const auto *c = find(v, 4);
+    return c && c->state == "freed";
+  }));
+  m.view([&](const krumpir::Snapshot &v) {
+    CHECK(v.captures.size() == 1);
+    CHECK(find(v, 4)->rows_held == 1);
+    return 0;
+  });
+  std::lock_guard<std::mutex> lock(mu);
+  CHECK(std::count_if(seen.begin(), seen.end(), [](const json &r) {
+          return r["op"] == "capture_free" && r["id"] == 3;
+        }) == 1);
 }
 
 TEST_CASE("clock fit: the shortest round trip gives the offset; t running ahead is not paced")
@@ -851,5 +959,60 @@ TEST_CASE("csv: series copied already to a file")
           "t,x,Motor.y\n0,1,\n0.25,,-1\n0.5,2,\n");
   }
   CHECK(krumpir::write_csv_file({"x"}, {{}}, "runner", dir.string()) == "nothing to export");
+  fs::remove_all(dir);
+}
+
+TEST_CASE("settings: saved and loaded again; a broken file or a wrong field loads what it can")
+{
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "krumpir_test_settings";
+  fs::remove_all(dir);
+  const std::string path = (dir / "krumpir" / "krumpir-tui.json").string();
+  std::string error = "x";
+
+  // Missing: the defaults, and no error
+  krumpir::Settings d = krumpir::load_settings(path, &error);
+  CHECK(error.empty());
+  CHECK(d.runners.empty());
+  CHECK(d.layout.vars_shown);
+
+  krumpir::Settings s;
+  s.runners = {"127.0.0.1:7700", "pi:7700"};
+  s.controllers["Motor"] = {"10.0.0.5:5555", {"speed", "current"}};
+  s.checked["Runner 1"] = {"x", "Motor.speed"};
+  s.single["Runner 1"] = true;
+  s.layout = {false, 40};
+  REQUIRE(krumpir::save_settings(path, s)); // makes the folder
+  CHECK_FALSE(fs::exists(path + ".tmp"));
+  krumpir::Settings r = krumpir::load_settings(path, &error);
+  CHECK(error.empty());
+  CHECK(r.runners == s.runners);
+  CHECK(r.controllers["Motor"].address == "10.0.0.5:5555");
+  CHECK(r.controllers["Motor"].watched == s.controllers["Motor"].watched);
+  CHECK(r.checked == s.checked);
+  CHECK(r.single == s.single);
+  CHECK_FALSE(r.layout.vars_shown);
+  CHECK(r.layout.vars_width == 40);
+
+  const auto write = [&path](const std::string &text) {
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+  };
+  write("{\"runners\": [\"a:1\"");
+  r = krumpir::load_settings(path, &error);
+  CHECK(error.find("not a settings file") != std::string::npos);
+  CHECK(r.runners.empty());
+
+  write(R"({"runners": "a:1", "single": {"Runner": 1, "Motor": true}, "future": 3,
+            "layout": {"vars_width": 60, "vars_shown": "no"}, "checked": {"Runner": ["y"]}})");
+  r = krumpir::load_settings(path, &error);
+  CHECK(error.find("runners") != std::string::npos);
+  CHECK(error.find("single.Runner") != std::string::npos);
+  CHECK(error.find("layout.vars_shown") != std::string::npos);
+  CHECK(error.find("future") == std::string::npos); // unknown keys are not an error
+  CHECK(r.runners.empty());
+  CHECK(r.single == std::map<std::string, bool>{{"Motor", true}});
+  CHECK(r.layout.vars_width == 60);
+  CHECK(r.layout.vars_shown);
+  CHECK(r.checked["Runner"] == std::set<std::string>{"y"});
   fs::remove_all(dir);
 }

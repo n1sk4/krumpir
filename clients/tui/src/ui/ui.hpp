@@ -13,6 +13,7 @@
 #include "ecu_model.hpp"
 #include "layout.hpp"
 #include "model.hpp"
+#include "settings.hpp"
 
 // The screens. Each tab is a component that reads the model's snapshot when it renders and
 // posts commands to it; none of them talks to the network.
@@ -25,11 +26,13 @@ using Controllers = std::vector<std::pair<std::string, EcuModel *>>;
 using Runners = std::vector<std::pair<std::string, Model *>>;
 
 // The frame: status bar, F-key tabs, the active tab, key bar. Adding a tab = one line in root.cpp.
-// Load and Monitor have a card per target on the left (the runners, then each controller); the
-// card picked is the same in both. The status bar is the runner picked last. addresses: one per
-// runner, for its Load tab.
+// Every tab has a card per target on the left (the runners, then each controller); the
+// card picked is the same in both. The status bar is the runner picked last. ? shows the keys of
+// the page, except in a text box, which types it. addresses: one per runner, for its Load tab.
+// settings: what the pages start from, and where they keep what the user changes (none: nothing
+// remembered).
 ftxui::Component Root(Runners runners, Controllers ecus, std::vector<std::string> addresses,
-                      std::function<void()> quit);
+                      std::function<void()> quit, std::shared_ptr<Settings> settings = nullptr);
 
 // F1: connect, pick a scenario or FMU on the runner, edit it as a form, check, save, load it.
 ftxui::Component LoadTab(Model &m, std::string address, std::function<void()> on_loaded);
@@ -37,13 +40,25 @@ ftxui::Component LoadTab(Model &m, std::string address, std::function<void()> on
 // F2: run state and controls, live variables, plot of the selected one, events. The variables pane
 // can be hidden (v) and resized (drag the divider, [ and ]); layout is shared by every Monitor
 // page. The connected controllers' watched signals are rows too, plotted on the run's t while it
-// is paced.
-ftxui::Component MonitorTab(Model &m, Controllers ecus, std::shared_ptr<MonitorLayout> layout);
+// is paced. The checked rows and the plot mode are remembered in settings under card.
+ftxui::Component MonitorTab(Model &m, Controllers ecus, std::shared_ptr<MonitorLayout> layout,
+                            std::shared_ptr<Settings> settings = nullptr, std::string card = "");
 
-// A controller's card on Load: address, connect, calibration grid.
-ftxui::Component ControllerSetup(EcuModel &ecu);
-// A controller's card on Monitor: state, trip, start/stop/clear, signals and their plot.
-ftxui::Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> layout);
+// F3: the captures the user armed on the runner: the list (id, state, rows, what and when), the
+// plot of the selected one, arm (a), stop (x), free (d), export (e). The list pane shares layout
+// with the Monitor pages.
+ftxui::Component CapturesTab(Model &m, std::shared_ptr<MonitorLayout> layout);
+// A controller's card on F3: one line, captures are the runner's.
+ftxui::Component CapturesNone();
+
+// A controller's card on Load: address, connect, calibration grid. The address connected to is
+// remembered in settings under card.
+ftxui::Component ControllerSetup(EcuModel &ecu, std::shared_ptr<Settings> settings,
+                                 std::string card);
+// A controller's card on Monitor: state, trip, start/stop/clear, signals and their plot. The
+// signals checked and the plot mode are remembered in settings under card.
+ftxui::Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> layout,
+                                   std::shared_ptr<Settings> settings, std::string card);
 
 // Shared look
 ftxui::Color StateColor(const std::string &state);
@@ -67,7 +82,7 @@ bool EscapeCloses(const ftxui::Event &e, const std::function<void()> &close);
 // if that is ever missed (zooming in shows it).
 std::vector<Sample> Thin(const std::deque<Sample> &h, double t0, double t1);
 const Sample *Nearest(const std::deque<Sample> &h, double t); // nullptr when h is empty or t NaN
-bool ParseNumber(const std::string &s, double *out);   // the whole text as a finite number
+bool ParseNumber(const std::string &s, double *out);          // the whole text as a finite number
 // The text typed in a value box: a number and, when min and max are both finite, inside them.
 // Returns "" with the number in *out, or why it is refused. Every place that writes a value to a
 // target uses this, so the checks are the same.

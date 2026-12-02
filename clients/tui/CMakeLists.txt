@@ -44,6 +44,7 @@ set(core_srcs
   src/layout.cpp
   src/model.cpp
   src/service.cpp
+  src/settings.cpp
   src/xcp.cpp)
 add_library(krumpir_tui_core STATIC ${core_srcs})
 target_include_directories(krumpir_tui_core PUBLIC src)
@@ -52,6 +53,7 @@ target_link_libraries(krumpir_tui_core PUBLIC nlohmann_json::nlohmann_json Threa
 
 # The screens: a library of their own, so the tests can draw them without a terminal.
 set(ui_srcs
+  src/ui/captures.cpp
   src/ui/controller.cpp
   src/ui/load.cpp
   src/ui/monitor.cpp

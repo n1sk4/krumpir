@@ -15,6 +15,7 @@
 #include <ftxui/screen/screen.hpp>
 
 #include "ecu_model.hpp"
+#include "fake_server.hpp"
 #include "model.hpp"
 #include "split.hpp"
 #include "ui.hpp"
@@ -261,6 +262,84 @@ TEST_CASE("ui root: the pane setting is shared by every Monitor page")
   CHECK(has(draw(r.root, 130, 36), " Signals"));
 }
 
+TEST_CASE("ui root: ? shows the keys of the page shown, and a text box types it")
+{
+  Rig r;
+  r.root->OnEvent(Event::Character('?'));
+  Screen s = draw(r.root, 130, 40);
+  CHECK(has(s, " Keys: Load, runner "));
+  CHECK(has(s, "v              on the list or the text: the form or the scenario text"));
+  r.root->OnEvent(Event::Character('?'));
+  CHECK_FALSE(has(draw(r.root, 130, 40), " Keys: "));
+  r.root->OnEvent(Event::F2);
+  r.root->OnEvent(Event::Character('?'));
+  s = draw(r.root, 130, 40);
+  CHECK(has(s, " Keys: Monitor, runner "));
+  CHECK(has(s, "r              reset a stopped or faulted run"));
+  r.root->OnEvent(Event::Escape);
+  r.root->OnEvent(Event::ArrowDown); // the controller's card
+  r.root->OnEvent(Event::Character('?'));
+  s = draw(r.root, 130, 40);
+  CHECK(has(s, " Keys: Monitor, controller "));
+  CHECK(has(s, "c              clear a latched trip"));
+  r.root->OnEvent(Event::Escape);
+  r.root->OnEvent(Event::F1);
+  r.root->OnEvent(Event::Character('?'));
+  CHECK(has(draw(r.root, 130, 40), "in the grid: write the changed values"));
+  r.root->OnEvent(Event::Escape);
+  r.root->OnEvent(Event::ArrowUp);    // the runner's card
+  r.root->OnEvent(Event::ArrowRight); // its file list
+  r.root->OnEvent(Event::ArrowUp);    // the list's filter box
+  r.root->OnEvent(Event::Character('?'));
+  s = draw(r.root, 130, 40);
+  CHECK_FALSE(has(s, " Keys: "));
+  CHECK(has(s, "filter ?"));
+}
+
+TEST_CASE("ui root: F3 lists the runner's captures with state and rows; a opens the arm dialog")
+{
+  FakeServer srv([](const krumpir::json &req) -> krumpir::json {
+    krumpir::json ok = {
+        {"ok", true},
+        {"state", "RUNNING"},
+        {"t", 1.0},
+        {"scenarios", krumpir::json::array()},
+        {"fmus", krumpir::json::array()},
+        {"variables", {{{"name", "speed"}, {"causality", "output"}, {"type", "Float64"}}}},
+        {"values", krumpir::json::object()}};
+    if (req["op"] == "capture_start") {
+      ok["id"] = 2;
+    } else if (req["op"] == "capture_fetch") { // three rows, all in the first fetch
+      ok["names"] = {"t", "speed"};
+      ok["rows"] = req["from"] == 0 ? krumpir::json{{0.1, 1.0}, {0.2, 2.0}, {0.3, 3.0}}
+                                    : krumpir::json::array();
+      ok["capture_state"] = "FINISHED";
+    }
+    return ok;
+  });
+  Rig r;
+  r.m.connect(srv.address());
+  r.m.arm({"speed"}, {{"var", "speed"}, {"op", ">"}, {"value", 100}}, nullptr, 0);
+  for (int i = 0; i < 300 && !r.m.view([](const krumpir::Snapshot &v) {
+         return !v.captures.empty() && v.captures[0].state == "FINISHED" && !v.vars.empty();
+       });
+       i++) {
+    std::this_thread::sleep_for(10ms);
+  }
+  r.root->OnEvent(Event::F3);
+  Screen s = draw(r.root, 130, 36);
+  CHECK(has(s, " Captures "));
+  CHECK(has(s, "  2 FINISHED       3 speed from speed>100"));
+  CHECK(has(s, "a arm"));
+  r.root->OnEvent(Event::Character('a'));
+  s = draw(r.root, 130, 36);
+  CHECK(has(s, " Arm a capture "));
+  CHECK(has(s, "[ ] speed"));
+  r.root->OnEvent(Event::Escape);
+  r.root->OnEvent(Event::ArrowDown); // the controller's card
+  CHECK(has(draw(r.root, 130, 36), "captures are a runner feature"));
+}
+
 TEST_CASE("ui number: six digits, and a word for what is not finite")
 {
   using krumpir::ui::Number;
@@ -448,7 +527,7 @@ TEST_CASE("ui thin: the window and one sample either side, at most ~4000")
   t = Thin(h, 0, 99999);
   CHECK(t.size() <= 4001);
   CHECK(t.front().t == 0);
-  CHECK(t.back().t == 99999); // the newest is always drawn
+  CHECK(t.back().t == 99999);                 // the newest is always drawn
   CHECK(Thin(h, 200000, 300000).size() == 1); // past the data: the last sample, for the edge
   CHECK(Thin({}, 0, 1).empty());
 }

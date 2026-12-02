@@ -43,6 +43,18 @@ struct ClockFit {
   void add(double send, double recv, double t);
 };
 
+// A capture the user armed (Model::arm): its triggers as sent, and the rows fetched so far.
+struct Capture {
+  int id;
+  std::vector<std::string> vars; // as sent; [] (all of them) until the first fetch names them
+  json start, stop;              // {var, op, value}, null: at once / none
+  double duration;               // s, 0: no limit
+  std::string
+      state; // ARMED, RUNNING, FINISHED; "lost" or "freed" (a reset): the runner has it no more
+  std::size_t rows_held = 0; // rows fetched so far (history drops the oldest past kHistory)
+  std::map<std::string, std::deque<Sample>> history; // per variable, as Snapshot::history
+};
+
 // What the UI shows. Written by the model's worker, read under Model::view.
 struct Snapshot {
   std::string address;
@@ -69,6 +81,7 @@ struct Snapshot {
   // Per variable. Inputs and outputs come from a capture armed at start (every step, also for
   // unpaced runs); parameters, and runs started elsewhere, from the polled values.
   std::map<std::string, std::deque<Sample>> history;
+  std::vector<Capture> captures;  // armed by the user, oldest first
   std::deque<std::string> events; // oldest first
 };
 
@@ -109,11 +122,21 @@ public:
   void unload();
   void write(std::string name, double value); // an input (replaces its signal) or a tunable param
   void signal(json stimulus);                 // one io.stimulus entry, see preset()
+  // A capture of vars ([]: every input and output) between the triggers ({var, op, value}, null:
+  // at once / none), for at most duration s (0: no limit). Polled until it has finished; a reset
+  // or unload frees it in the runner: it stays in the list as "freed" while it holds rows.
+  void arm(std::vector<std::string> vars, json start, json stop, double duration);
+  void stop_capture(int id); // ends the recording; the rows stay
+  // Gives snapshot captures[index] back to the runner and drops it from the list; id: its id, so
+  // nothing is freed when the list changed in between.
+  void free_capture(std::size_t index, int id);
   // The samples of names with t in [t0, t1] (NaN: all) to a CSV in the current directory; the
   // event says where. Needs no link.
   void export_csv(std::vector<std::string> names, double t0, double t1);
   // Series copied already (series[k] is names[k]'s, sorted by t), as the other export writes them.
-  void export_csv(std::vector<std::string> names, std::vector<std::vector<Sample>> series);
+  // stem: the start of the file name, "": export_stem.
+  void export_csv(std::vector<std::string> names, std::vector<std::vector<Sample>> series,
+                  std::string stem = "");
   std::string export_stem = "runner"; // the start of an export's file name; set before exporting
 
 private:
@@ -123,13 +146,16 @@ private:
   void reconnect(); // worker thread
   void poll();
   void fetch_vars();
-  void fetch_capture();
-  void free_capture();                                          // worker thread
+  void fetch_start_capture();
+  void free_start_capture();   // worker thread
+  void fetch_captures();       // the user's, worker thread
+  std::size_t drop_captures(); // the runner freed them (reset, unload); worker thread
   void add_sample(const std::string &name, double t, double v); // caller holds mu_
   void do_reset();                                              // worker thread
   void event(const std::string &text);                          // takes the lock
   void note(const std::string &text, bool ok); // the form's note and an event (takes the lock)
   void do_load(const std::string &label, const json &args); // worker thread
+  std::string why(const ServiceError &e) const;             // explain() in the shown state
 
   Service svc_;
   std::map<std::string, std::pair<bool, json>>
@@ -154,6 +180,11 @@ private:
 };
 
 bool ends_with(const std::string &s, const std::string &tail);
+
+// A refusal as one line: what its code means and what to do, then the runner's own text in
+// brackets when it adds to that. state: the session's state when it was refused (for bad_state).
+// A service that sends no code, or one this client does not know, gives the runner's text as it is.
+std::string explain(const ServiceError &e, const std::string &state);
 
 // The series as CSV: `t,<name>,...`, one row per distinct t of any of them, ascending; a series
 // without a sample at that t, or a NaN or inf value, is an empty cell (never interpolated).

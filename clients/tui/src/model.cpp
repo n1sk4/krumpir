@@ -53,6 +53,33 @@ bool readable(const std::string &state)
   return state == "INITIALIZED" || state == "RUNNING" || state == "STOPPED";
 }
 
+// A sample after the last one of h; the oldest goes past Model::kHistory.
+void append(std::deque<Sample> &h, double t, double v)
+{
+  if (h.empty() || t > h.back().t) {
+    h.push_back({t, v});
+    if (h.size() > Model::kHistory) {
+      h.pop_front();
+    }
+  }
+}
+
+// The runner still holds it: not "lost" nor "freed" (a reset), so its id is its own.
+bool live(const Capture &c) { return c.state != "lost" && c.state != "freed"; }
+
+// The rows of a capture_fetch reply (names: t, then the variables) into history.
+void append_rows(std::map<std::string, std::deque<Sample>> &history, const json &names,
+                 const json &rows)
+{
+  for (const auto &row : rows) {
+    const double t = row.at(0).get<double>();
+    for (std::size_t k = 1; k < names.size() && k < row.size(); k++) {
+      append(history[names[k].get<std::string>()], t,
+             row[k].is_number() ? row[k].get<double>() : NAN);
+    }
+  }
+}
+
 } // namespace
 
 double steady_s()
@@ -80,6 +107,42 @@ void ClockFit::add(double send, double recv, double t)
 bool ends_with(const std::string &s, const std::string &tail)
 {
   return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+std::string explain(const ServiceError &e, const std::string &state)
+{
+  std::string what;
+  if (e.code == "bad_state") {
+    const char *todo = state == "IDLE"                               ? ": load a scenario first"
+                       : state == "LOADED" || state == "INITIALIZED" ? ": start it first"
+                       : state == "RUNNING"                          ? ": stop it first"
+                       : state == "STOPPED" || state == "FAULT"      ? ": reset it first"
+                                                                     : "";
+    what = (state.empty() ? std::string("not in the runner's state")
+                          : "not while the run is " + state) +
+           todo;
+  } else {
+    static const std::map<std::string, const char *> meaning = {
+        {"bad_request", "the runner did not take the request: a wrong or missing value"},
+        {"not_found", "the runner has no such variable, file, capture or FMU"},
+        {"not_writable",
+         "this variable cannot be written (an output, a fixed parameter or an unmapped input)"},
+        {"bad_scenario",
+         "the scenario does not parse or does not match its FMU: fix it, check again"},
+        {"exists", "a scenario of that name exists: tick \"replace it if it exists\" to overwrite"},
+        {"limit", "over a limit of the runner (captures, buffer, line or file size)"},
+        {"timeout", "the runner's loop did not answer in time"},
+        {"fault", "the FMU or the I/O backend returned an error: reset or unload the run"},
+        {"internal", "the runner failed inside (out of memory or the like)"},
+        {"busy", "another client is connected: disconnect it first"},
+    };
+    const auto it = meaning.find(e.code);
+    if (it == meaning.end()) {
+      return e.what();
+    }
+    what = it->second;
+  }
+  return what.find(e.what()) == std::string::npos ? what + " (" + e.what() + ")" : what;
 }
 
 std::size_t write_csv(std::ostream &out, const std::vector<std::string> &names,
@@ -273,7 +336,7 @@ void Model::guarded(const std::function<void()> &job)
   try {
     job();
   } catch (const ServiceError &e) {
-    event(std::string("error: ") + e.what());
+    event("error: " + why(e));
   } catch (const LinkError &e) {
     bool told;
     {
@@ -373,21 +436,25 @@ void Model::poll()
   }
   if (state == "IDLE") {
     cap_id_ = -1;
+    drop_captures(); // unloaded, by this client or another
   }
   if (need_vars) {
     fetch_vars();
+  }
+  if (state != "IDLE") {
+    fetch_captures();
   }
   if (!read) {
     return;
   }
   if (cap_id_ >= 0) {
     try {
-      fetch_capture();
+      fetch_start_capture();
     } catch (const ServiceError &e) { // e.g. a restarted runner: the id is gone
       cap_id_ = -1;
       cap_from_ = 0;
       captured_.clear();
-      event(std::string("capture lost, polling instead: ") + e.what());
+      event("capture lost, polling instead: " + why(e));
     }
   }
   {
@@ -414,40 +481,93 @@ void Model::poll()
 
 void Model::add_sample(const std::string &name, double t, double v)
 {
-  auto &h = snap_.history[name];
-  if (h.empty() || t > h.back().t) {
-    h.push_back({t, v});
-    if (h.size() > kHistory) {
-      h.pop_front();
-    }
-  }
+  append(snap_.history[name], t, v);
 }
 
 // The rows the start capture recorded since the last fetch. When it has finished with nothing
 // new (the run ended, or its buffer is full on an endless run) the polled values take over.
-void Model::fetch_capture()
+void Model::fetch_start_capture()
 {
   const json r = svc_.call("capture_fetch", {{"id", cap_id_}, {"from", cap_from_}});
   const json &names = r.at("names");
   const json &rows = r.at("rows");
   if (rows.empty() && str(r, "capture_state") == "FINISHED") {
-    free_capture();
+    free_start_capture();
     return;
   }
   cap_from_ += rows.size();
   captured_ = names.get<std::vector<std::string>>();
   std::lock_guard<std::mutex> lock(mu_);
-  for (const auto &row : rows) {
-    const double t = row.at(0).get<double>();
-    for (std::size_t k = 1; k < names.size() && k < row.size(); k++) {
-      add_sample(names[k].get<std::string>(), t, row[k].is_number() ? row[k].get<double>() : NAN);
+  append_rows(snap_.history, names, rows);
+}
+
+// The rows of each of the user's captures since the last fetch. Once one reports FINISHED it is
+// fetched once more, for rows recorded while that reply was made, and then no longer. One the
+// runner no longer knows (not_found: freed by another client's reset, say) is "lost", its rows
+// kept.
+void Model::fetch_captures()
+{
+  std::vector<std::pair<int, std::size_t>> due; // id, rows held
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto &c : snap_.captures) {
+      if (c.state == "ARMED" || c.state == "RUNNING") {
+        due.emplace_back(c.id, c.rows_held);
+      }
+    }
+  }
+  for (auto [id, from] : due) {
+    for (bool again = true; again;) {
+      json r;
+      std::string lost;
+      try {
+        r = svc_.call("capture_fetch", {{"id", id}, {"from", from}});
+      } catch (const ServiceError &e) {
+        lost = why(e);
+      }
+      std::unique_lock<std::mutex> lock(mu_);
+      const auto c = std::find_if(snap_.captures.begin(), snap_.captures.end(),
+                                  [id = id](const Capture &x) { return x.id == id && live(x); });
+      if (!lost.empty()) {
+        c->state = "lost";
+        lock.unlock();
+        event("capture " + std::to_string(id) + " lost: " + lost);
+        break;
+      }
+      const json &names = r.at("names");
+      const json &rows = r.at("rows");
+      append_rows(c->history, names, rows);
+      from = c->rows_held += rows.size();
+      if (c->vars.empty() && names.size() > 1) {
+        c->vars.assign(names.begin() + 1, names.end());
+      }
+      const std::string state = str(r, "capture_state");
+      again = state == "FINISHED" && c->state != "FINISHED";
+      c->state = state;
     }
   }
 }
 
+// After a reset or an unload the runner holds none of them, and a new one may get an old id.
+// Those with rows stay "freed", for their rows (often why they were armed); the others go.
+std::size_t Model::drop_captures()
+{
+  std::lock_guard<std::mutex> lock(mu_);
+  std::size_t n = 0;
+  auto &all = snap_.captures;
+  for (auto &c : all) {
+    n += live(c);
+    c.state = "freed";
+  }
+  all.erase(
+      std::remove_if(all.begin(), all.end(), [](const Capture &c) { return c.rows_held == 0; }),
+      all.end());
+  return n;
+}
+
 // Gives the start capture's id back for a later one. A runner without capture_free refuses;
 // its reset and unload free it.
-void Model::free_capture()
+void Model::free_start_capture()
 {
   if (cap_id_ >= 0) {
     try {
@@ -543,7 +663,7 @@ void Model::connect(std::string address)
       if (e.code != "busy") {
         throw;
       }
-      event("cannot connect to " + address + ": " + e.what());
+      event("cannot connect to " + address + ": " + why(e));
       return;
     }
     {
@@ -595,13 +715,23 @@ void Model::describe(std::string path)
     try {
       reply = svc_.call("describe", {{ends_with(path, ".fmu") ? "fmu" : "scenario", path}});
     } catch (const ServiceError &e) {
-      reply = {{"text", ""}, {"problem", e.what()}};
+      reply = {{"text", ""}, {"problem", why(e)}};
     }
     std::lock_guard<std::mutex> lock(mu_);
     snap_.described_path = path;
     snap_.described = std::move(reply);
     snap_.note.clear();
   });
+}
+
+std::string Model::why(const ServiceError &e) const
+{
+  std::string state;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    state = snap_.state;
+  }
+  return explain(e, state);
 }
 
 void Model::note(const std::string &text, bool ok)
@@ -625,10 +755,11 @@ void Model::do_load(const std::string &label, const json &args)
   try {
     svc_.call("load", args);
   } catch (const ServiceError &e) {
-    note(std::string("not loaded: ") + e.what(), false);
+    note("not loaded: " + why(e), false);
     return;
   }
   cap_id_ = -1;
+  drop_captures();
   {
     std::lock_guard<std::mutex> lock(mu_);
     snap_.loaded = label;
@@ -662,7 +793,7 @@ void Model::check(std::string toml)
       svc_.call("check", {{"toml", toml}});
       note("check: ok, the runner takes it", true);
     } catch (const ServiceError &e) {
-      note(std::string("check: ") + e.what(), false);
+      note("check: " + why(e), false);
     }
   });
 }
@@ -673,7 +804,7 @@ void Model::save(std::string path, std::string toml, bool overwrite)
     try {
       svc_.call("save", {{"path", path}, {"toml", toml}, {"overwrite", overwrite}});
     } catch (const ServiceError &e) {
-      note(std::string("not saved: ") + e.what(), false);
+      note("not saved: " + why(e), false);
       return;
     }
     note("saved " + path, true);
@@ -690,7 +821,7 @@ void Model::start()
     if (st == "STOPPED" || st == "FAULT") {
       do_reset();
     }
-    free_capture();
+    free_start_capture();
     try { // every input and output from step 0; refused once running: then polling only
       cap_id_ = svc_.call("capture_start").at("id").get<int>();
     } catch (const ServiceError &) {
@@ -727,6 +858,68 @@ void Model::signal(json stimulus)
   });
 }
 
+void Model::arm(std::vector<std::string> vars, json start, json stop, double duration)
+{
+  post([this, vars, start, stop, duration] {
+    json args = json::object();
+    if (!vars.empty()) {
+      args["vars"] = vars;
+    }
+    if (!start.is_null()) {
+      args["start"] = start;
+    }
+    if (!stop.is_null()) {
+      args["stop"] = stop;
+    }
+    if (duration > 0) {
+      args["duration"] = duration;
+    }
+    int id;
+    try {
+      id = svc_.call("capture_start", args).at("id").get<int>();
+    } catch (const ServiceError &e) {
+      event("capture not armed: " + why(e) +
+            (e.code == "limit" ? "; the capture the plot records from start counts as one" : ""));
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      snap_.captures.push_back({id, vars, start, stop, duration, "ARMED", 0, {}});
+    }
+    event("capture " + std::to_string(id) + " armed");
+  });
+}
+
+void Model::stop_capture(int id)
+{
+  post([this, id] {
+    svc_.call("capture_stop", {{"id", id}});
+    event("capture " + std::to_string(id) + " stopped");
+  });
+}
+
+// Dropped from the list first, so a refusal (shown as an event) still leaves it gone. A lost or
+// freed one is not sent: its id may be another capture's by now. Nothing when the list changed
+// since the UI read it (index is no longer id).
+void Model::free_capture(std::size_t index, int id)
+{
+  post([this, index, id] {
+    bool held;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto &all = snap_.captures;
+      if (index >= all.size() || all[index].id != id) {
+        return;
+      }
+      held = all[index].state != "lost" && all[index].state != "freed";
+      all.erase(all.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+    if (held) {
+      svc_.call("capture_free", {{"id", id}});
+    }
+  });
+}
+
 void Model::export_csv(std::vector<std::string> names, double t0, double t1)
 {
   post([this, names, t0, t1, stem = export_stem] {
@@ -734,9 +927,10 @@ void Model::export_csv(std::vector<std::string> names, double t0, double t1)
   });
 }
 
-void Model::export_csv(std::vector<std::string> names, std::vector<std::vector<Sample>> series)
+void Model::export_csv(std::vector<std::string> names, std::vector<std::vector<Sample>> series,
+                       std::string stem)
 {
-  post([this, names, series, stem = export_stem] {
+  post([this, names, series, stem = stem.empty() ? export_stem : stem] {
     event(write_csv_file(names, series, stem, ""));
   });
 }
@@ -745,6 +939,7 @@ void Model::do_reset()
 {
   const json s = svc_.call("reset").at("summary");
   cap_id_ = -1;
+  const std::size_t freed = drop_captures();
   {
     std::lock_guard<std::mutex> lock(mu_);
     snap_.history.clear();
@@ -753,7 +948,7 @@ void Model::do_reset()
   char line[160];
   std::snprintf(line, sizeof line, "reset: the run of %.0f steps ended, again from t = 0",
                 num(s, "steps"));
-  event(line);
+  event(freed ? line + (", " + std::to_string(freed) + " captures freed") : std::string(line));
   for (const auto &[name, sp] : setpoints_) { // keep what was set: the run starts with it again
     try {
       if (sp.first) {
@@ -762,7 +957,7 @@ void Model::do_reset()
         svc_.call("write", {{"values", {{name, sp.second}}}});
       }
     } catch (const ServiceError &e) {
-      event("not kept: " + name + ": " + e.what());
+      event("not kept: " + name + ": " + why(e));
     }
   }
 }

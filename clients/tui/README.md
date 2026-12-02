@@ -8,9 +8,9 @@ the Pi; the runner can be on another machine. Building: [../../BUILDING.md](../.
 
 ```
  krumpir-tui   runner 127.0.0.1:7700  * connected  | scenarios/dcmotor.toml  STOPPED
-───────┬─────────────────────────────────────────────────────────────────────────────
-F1 Load│F2 Monitor
-───────┴─────────────────────────────────────────────────────────────────────────────
+───────┬──────────┬──────────────────────────────────────────────────────────────────
+F1 Load│F2 Monitor│F3 Captures
+───────┴──────────┴──────────────────────────────────────────────────────────────────
  STOPPED   t 1.000 / 1 s  steps 1000  overruns 0  step max 13.5 us   Start  Stop  Unload
 ╭ Variables ────────────────────────────╮╭ Plot: duty ───────────────────────────────╮
 │> duty            input          0.5   ││0.5        ⢸⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉ ⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉│
@@ -24,43 +24,62 @@ F1 Load│F2 Monitor
 
 ```sh
 cd runner && <build>/runner/krumpir serve     # in the directory with scenarios/ and fmus/
-<build>/clients/tui/krumpir-tui               # connects to 127.0.0.1:7700
+<build>/clients/tui/krumpir-tui               # the runners of last time, else 127.0.0.1:7700
 krumpir-tui 192.168.1.20:7700                 # a runner on the Pi (serve 0.0.0.0:7700 there)
 krumpir-tui 127.0.0.1:7700 192.168.1.20:7700  # several runners, a card each
 krumpir-tui --repo ~/krumpir                  # where controllers/ is (default: found upwards)
 ```
 
-| Key | |
-|-----|-|
-| F1 / F2 | Load / Monitor tab (or click the tab) |
-| up / down | (the cards, both tabs) a runner or a controller |
-| Tab, arrows | move between the cards, fields and lists |
-| Enter | on a file: load it (as edited); in the path: open that file |
-| up / down | (Load, the form) the next or previous field; space ticks a box, Enter opens a list |
-| v | (Load) the form or the scenario text |
-| s / x / u | (Monitor) start / stop / unload; `s` on a stopped run resets it and starts again |
-| r | (Monitor) reset a stopped or faulted run: the same scenario again from t = 0 |
-| up / down | (Monitor) the variable to plot |
-| w, Enter | (Monitor) write a value to the selected tunable parameter, or play a signal on the selected input (`constant` is a plain value) |
-| w | (Monitor, a controller) write a calibration parameter, inside its limits |
-| Enter | (Load, a controller) in the address: connect; in the grid: write the changed values |
-| s / x / c | (Monitor, a controller) start / stop / clear a latched trip |
-| space, Enter | (Monitor, a controller) on a signal: plot it or not |
-| m | (Monitor) one graph each / all in one |
-| + / -, wheel | (Monitor) zoom the plot in / out in time (`=` is `+`) |
-| < / > | (Monitor) pan the plot a quarter of its width; freezes it |
-| f | (Monitor) freeze the plot while the run goes on / follow the newest samples again |
-| 0 | (Monitor) the whole history, following |
-| a / b, click / right click | (Monitor) cursor A / B on at the centre or off; a click puts it there |
-| , / . | (Monitor) the last placed cursor one column left / right |
-| v | (Monitor) hide or show the variables pane; the plot takes the room |
-| [ / ] | (Monitor) the variables pane narrower / wider by 4 columns |
-| e | (Monitor) write the plotted signals in the shown window to a CSV in the current directory |
-| { / } | (Monitor, runner) move the controller signals 1 ms earlier / later on the run's t |
-| Esc | close a dialog |
-| F10, Ctrl+C | quit |
+| Key | Where | |
+|-----|-------|-|
+| Enter | Load, runner | on a file: load it (as edited); in the address: connect; in the path: open that file |
+| up / down | Load, runner | in the form: the next or previous field; space ticks a box, Enter opens a list |
+| `v` | Load, runner | on the list or the text: the form or the scenario text |
+| PgUp / PgDn | Load, runner | scroll the form or the text (the wheel too) |
+| Enter | Load, controller | in the address: connect; in the grid: write the changed values |
+| `s` | Monitor, runner | start; on a stopped run: reset it and start again |
+| `x` | Monitor, runner | stop the run |
+| `r` | Monitor, runner | reset a stopped or faulted run: the same scenario again from t = 0 |
+| `u` | Monitor, runner | unload the run |
+| `w` / Enter | Monitor, runner | write the selected tunable parameter, or play a signal on the selected input |
+| `s` | Monitor, controller | start the controller's loop |
+| `x` | Monitor, controller | stop the controller's loop |
+| `c` | Monitor, controller | clear a latched trip |
+| `w` | Monitor, controller | write a calibration parameter, inside its limits |
+| space | Monitor, runner | on a variable: plot it or not |
+| `c` | Monitor, runner | uncheck all: the selected one is plotted |
+| space / Enter | Monitor, controller | on a signal: plot it or not |
+| `a` | Captures, runner | arm a capture: the variables, start and stop triggers, duration |
+| `x` | Captures, runner | stop the selected capture recording; the rows stay |
+| `d` | Captures, runner | free the selected capture (asks while it records) |
+| `e` | Captures, runner | write the selected capture, all of it, to a CSV in the current directory |
+| `m` | Monitor, Captures | one graph each / all in one |
+| `e` | Monitor | write what is plotted, in the window shown, to a CSV in the current directory |
+| `+` / `-`, wheel | Monitor, Captures | zoom in / out in time (`=` is `+`) |
+| `<` / `>` | Monitor, Captures | pan a quarter of the width; freezes the plot |
+| `f` | Monitor, Captures | freeze the plot / follow the newest samples again |
+| `0` | Monitor, Captures | the whole history, following |
+| `a` / `b`, clicks | Monitor | cursor A / B at the centre or off; a click puts A there, a right click B |
+| `b`, clicks | Captures | the same, by click for A (`a` arms) |
+| `,` / `.` | Monitor, Captures | the last placed cursor one column left / right |
+| `{` / `}` | Monitor, runner | the controller signals 1 ms earlier / later on the run's t |
+| up / down | Monitor | on the list: the variable or signal to plot |
+| up / down | Captures | on the list: the capture to plot |
+| `v` | Monitor, Captures | hide or show the list pane; the plot takes the room |
+| `[` / `]` | Monitor, Captures | the list pane narrower / wider (or drag the divider) |
+| Tab, arrows | Load | move between the cards, fields and lists |
+| up / down | every tab | on the cards: the runner or controller |
+| F1 | Monitor, Captures | the Load tab |
+| F2 | Load, Captures | the Monitor tab |
+| F3 | Load, Monitor | the Captures tab |
+| Esc | Load (runner), Monitor, Captures | close a dialog |
+| `?` | every tab | these keys; Esc or `?` closes them |
+| F10 | every tab | quit (Ctrl+C too) |
 
-Both tabs have a card per target on the left: the runners (`Runner`, or `Runner 1`, `Runner 2`, ...
+`?` shows these keys for the page shown (not in a text box, which types it); the key bar has the
+short ones.
+
+Every tab has a card per target on the left: the runners (`Runner`, or `Runner 1`, `Runner 2`, ...
 when several are given), then each controller of the repository (green while its link is up;
 several can be connected at once). The status bar shows the runner picked last.
 
@@ -103,6 +122,18 @@ several can be connected at once). The status bar shows the runner picked last.
   signal without a sample at that t (polled ones have their own times) is an empty cell, never
   interpolated. The event names the file, the rows and the t range. On the runner's page the
   controller signals plotted are written too, on the run's `t` as shown (trim included).
+- **Captures** (runner): recordings armed by hand, besides the one the plot records from start.
+  `a` picks the inputs and outputs to record (none ticked: all of them), a start trigger (a
+  variable, `>` `>=` `<` `<=`, a value; empty: at once), a stop trigger (the same; empty: none)
+  and a duration in s (empty: no limit). The list shows each one's id, state (`ARMED`, `RUNNING`,
+  `FINISHED`), the rows held and what it records in short (`speed from speed>100 2 s`); the plot
+  shows the selected one, with the same keys as on Monitor (cursor A by click: `a` arms). Rows
+  are fetched while it records, up to 200 000 per variable. `x` stops it, `d` frees it in the
+  runner (asking first while it still records), `e` writes all of it to
+  `krumpir-<card>-capture-<id>-YYYYMMDD-HHMMSS.csv`. The runner holds up to 8 per load, the one
+  of the plot included; a reset (also the one before starting a stopped run again), a new load or
+  an unload frees them in the runner: those with rows stay in the list as `freed`, until `d`, and
+  one the runner no longer knows (a restarted runner) is `lost`, its rows kept too.
 - A written value takes effect at the next step, and on an input replaces its signal. Signal
   presets: constant (value), step (from, after s, to), ramp (from, to, over s), sine (offset,
   amplitude, freq Hz), pulse (low, high, period s, duty). Outputs and fixed parameters are refused.
@@ -118,6 +149,17 @@ several can be connected at once). The status bar shows the runner picked last.
 A lost link (not Disconnect) is tried again every 2 s until it is back (`~ reconnecting`); what is
 shown is kept, and nothing is sent again: a run started before goes on in its plot, a controller's
 DAQ starts again. Disconnect stops trying; Connect starts afresh.
+
+A request the runner refuses is shown by its code: what it means and what to do (`not while the
+run is RUNNING: stop it first`, `this variable cannot be written`, ...), then the runner's own text
+in brackets. In the events pane, and in the note of the Load form.
+
+**Settings** are remembered between starts in `krumpir-tui.json`, in `%APPDATA%\krumpir` on
+Windows and `$XDG_CONFIG_HOME/krumpir` (or `~/.config/krumpir`) elsewhere: the runners'
+addresses (used when none is given), each controller's address and checked signals, the checked
+variables and the plot mode of each Monitor page, and the width and hiding of the list pane. It
+is read at start and written on quit; a broken file is ignored (said on quit) and then replaced.
+Delete it to start fresh.
 
 The controller takes one XCP master at a time, and the service one client: while the TUI is
 connected, `xcpclient` and `EcuPort` cannot connect to the controller, and a script using

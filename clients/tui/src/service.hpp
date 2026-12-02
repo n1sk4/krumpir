@@ -13,6 +13,20 @@ namespace krumpir
 
 using json = nlohmann::json;
 
+// A string or number member of a reply; "" or 0 when it is missing or of another type (where
+// j.value() would throw).
+inline std::string str(const json &j, const char *key)
+{
+  const auto it = j.find(key);
+  return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+inline double num(const json &j, const char *key)
+{
+  const auto it = j.find(key);
+  return it != j.end() && it->is_number() ? it->get<double>() : 0.0;
+}
+
 // The service refused a request (its reply had "ok": false). The connection is fine, except
 // for "busy": another client is connected, and the service has closed it. code: the kind of
 // refusal (bad_state, not_found, busy, ...), "" from a service that sends none.

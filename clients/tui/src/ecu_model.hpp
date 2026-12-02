@@ -2,7 +2,6 @@
 
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <map>
@@ -37,8 +36,8 @@ struct CalParam {
 };
 
 struct EcuSnapshot {
-  std::vector<Controller> controllers;
   std::string selected;  // dir of the opened controller ("" when none)
+  std::string name;      // its name, e.g. "t12"
   std::string a2l_error; // why its A2L could not be read
   std::string epk;       // of the opened A2L
 
@@ -87,24 +86,24 @@ public:
     return f(static_cast<const EcuSnapshot &>(snap_));
   }
 
-  void scan(std::string root);       // find the controllers
-  void open(std::string dir);        // a controller of the scan: its description and A2L
+  void open(Controller c);           // its description and A2L
   void connect(std::string address); // "" : the A2L's address
   void disconnect();
   void write(std::string param, double value); // by parameter name, checked against its limits
   void request(std::string command);           // "start", "stop" or "clear"
   void watch(std::vector<std::string> names);  // the signals to poll and keep a history of
-  void export_csv(std::vector<std::string> names, double t0, double t1); // as Model's
+  // The samples of names with t in [t0, t1] (NaN: all) to a CSV in the current directory; the
+  // event says where. Needs no link.
+  void export_csv(std::vector<std::string> names, double t0, double t1);
 
 private:
-  void post(std::function<void()> job);
   void worker();
   void guarded(const std::function<void()> &job);
   void reconnect(); // worker thread
   void poll();
   void restart_daq(); // the watched signals with an event by DAQ (worker thread)
   void take_daq();    // waits up to period_ for DAQ samples (worker thread)
-  void event(const std::string &text);
+  void event(const std::string &text) { push_event(mu_, snap_.events, text, kEvents); }
 
   Ecu ecu_;
   A2l a2l_; // of the opened controller (worker thread only)
@@ -120,10 +119,7 @@ private:
   mutable std::mutex mu_; // guards snap_
   EcuSnapshot snap_;
 
-  std::mutex qmu_; // guards jobs_ and quit_
-  std::condition_variable cv_;
-  std::deque<std::function<void()>> jobs_;
-  bool quit_ = false;
+  JobQueue jobs_;
   std::thread thread_; // last: starts after everything above exists
 };
 

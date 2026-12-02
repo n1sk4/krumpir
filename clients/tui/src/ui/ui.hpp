@@ -69,6 +69,13 @@ std::string Number(double v);
 // s cut to width characters, ending in "~" when it was longer: the same cut everywhere a name
 // has to fit a column.
 std::string Fit(const std::string &s, int width);
+// The one-line feedback under a page's header, blank when there is none.
+ftxui::Element Hint(const std::string &hint);
+// A target's link: connected, reconnecting or disconnected, in its colour.
+ftxui::Element LinkText(bool connected, bool reconnecting);
+// Keeps a menu's selected row inside its n rows. The menu sets -1 while the list is empty, so it
+// is clamped from both sides.
+void ClampSelected(int &selected, std::size_t n);
 
 // Shared ways of building the screens
 ftxui::InputOption OneLine(); // a text box that stays on one line
@@ -82,7 +89,6 @@ bool EscapeCloses(const ftxui::Event &e, const std::function<void()> &close);
 // if that is ever missed (zooming in shows it).
 std::vector<Sample> Thin(const std::deque<Sample> &h, double t0, double t1);
 const Sample *Nearest(const std::deque<Sample> &h, double t); // nullptr when h is empty or t NaN
-bool ParseNumber(const std::string &s, double *out);          // the whole text as a finite number
 // The text typed in a value box: a number and, when min and max are both finite, inside them.
 // Returns "" with the number in *out, or why it is refused. Every place that writes a value to a
 // target uses this, so the checks are the same.

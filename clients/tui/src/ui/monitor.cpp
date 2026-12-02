@@ -7,6 +7,7 @@
 
 #include <ftxui/component/event.hpp>
 
+#include "form.hpp"
 #include "split.hpp"
 #include "ui.hpp"
 
@@ -173,7 +174,7 @@ Component MonitorTab(Model &m, Controllers ecus, std::shared_ptr<MonitorLayout> 
     const Preset &p = presets()[static_cast<std::size_t>(s->kind)];
     std::vector<double> f(p.fields.size());
     for (std::size_t i = 0; i < f.size(); i++) {
-      if (!ParseNumber(s->fields[i], &f[i])) {
+      if (!parse_number(s->fields[i], &f[i])) {
         s->error = std::string(p.fields[i]) + ": not a number";
         return;
       }
@@ -319,7 +320,7 @@ Component MonitorTab(Model &m, Controllers ecus, std::shared_ptr<MonitorLayout> 
             row(ctrl[k].name, "ctrl", ctrl[k].value);
           }
         }
-        s->selected = std::clamp(s->selected, 0, std::max(0, static_cast<int>(s->rows.size()) - 1));
+        ClampSelected(s->selected, s->rows.size());
         const std::size_t at =
             s->shown.empty() ? 0 : s->shown[static_cast<std::size_t>(s->selected)];
         s->sel = s->shown.empty()     ? Variable{}
@@ -340,7 +341,7 @@ Component MonitorTab(Model &m, Controllers ecus, std::shared_ptr<MonitorLayout> 
     return vbox({
         hbox({header | flex, start->Render(), text(" "), stop->Render(), text(" "), reset->Render(),
               text(" "), unload->Render(), text(" ")}),
-        s->hint.empty() ? text("") : text(" " + s->hint) | color(Color::Yellow),
+        Hint(s->hint),
         split->render(PlotPane(data, s->plot, s->single)),
         events | size(HEIGHT, EQUAL, kEventsRows),
     });

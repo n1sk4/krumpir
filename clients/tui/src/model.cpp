@@ -14,18 +14,6 @@ namespace krumpir
 namespace
 {
 
-double num(const json &j, const char *key)
-{
-  const auto it = j.find(key);
-  return it != j.end() && it->is_number() ? it->get<double>() : 0.0;
-}
-
-std::string str(const json &j, const char *key)
-{
-  const auto it = j.find(key);
-  return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
-}
-
 // A CSV cell: quoted when it holds a comma, a quote or a line break, the quotes doubled.
 std::string cell(const std::string &s)
 {
@@ -53,17 +41,6 @@ bool readable(const std::string &state)
   return state == "INITIALIZED" || state == "RUNNING" || state == "STOPPED";
 }
 
-// A sample after the last one of h; the oldest goes past Model::kHistory.
-void append(std::deque<Sample> &h, double t, double v)
-{
-  if (h.empty() || t > h.back().t) {
-    h.push_back({t, v});
-    if (h.size() > Model::kHistory) {
-      h.pop_front();
-    }
-  }
-}
-
 // The runner still holds it: not "lost" nor "freed" (a reset), so its id is its own.
 bool live(const Capture &c) { return c.state != "lost" && c.state != "freed"; }
 
@@ -75,12 +52,82 @@ void append_rows(std::map<std::string, std::deque<Sample>> &history, const json 
     const double t = row.at(0).get<double>();
     for (std::size_t k = 1; k < names.size() && k < row.size(); k++) {
       append(history[names[k].get<std::string>()], t,
-             row[k].is_number() ? row[k].get<double>() : NAN);
+             row[k].is_number() ? row[k].get<double>() : NAN, Model::kHistory);
     }
   }
 }
 
 } // namespace
+
+void append(std::deque<Sample> &h, double t, double v, std::size_t cap)
+{
+  if (h.empty() || t > h.back().t) {
+    h.push_back({t, v});
+    if (h.size() > cap) {
+      h.pop_front();
+    }
+  }
+}
+
+void push_event(std::mutex &mu, std::deque<std::string> &events, const std::string &text,
+                std::size_t max)
+{
+  char stamp[16];
+  const std::time_t now = std::time(nullptr);
+  std::strftime(stamp, sizeof stamp, "%H:%M:%S ", std::localtime(&now));
+  std::lock_guard<std::mutex> lock(mu);
+  events.push_back(stamp + text);
+  if (events.size() > max) {
+    events.pop_front();
+  }
+}
+
+void JobQueue::post(std::function<void()> job)
+{
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    jobs_.push_back(std::move(job));
+  }
+  cv_.notify_one();
+}
+
+void JobQueue::quit()
+{
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    quit_ = true;
+  }
+  cv_.notify_one();
+}
+
+bool JobQueue::quitting()
+{
+  std::lock_guard<std::mutex> lock(mu_);
+  return quit_;
+}
+
+bool JobQueue::drain(std::chrono::milliseconds wait, std::mutex &mu, bool &busy,
+                     const std::function<void(const std::function<void()> &)> &run)
+{
+  std::unique_lock<std::mutex> lock(mu_);
+  cv_.wait_for(lock, wait, [this] { return quit_ || !jobs_.empty(); });
+  while (!jobs_.empty() && !quit_) {
+    auto job = std::move(jobs_.front());
+    jobs_.pop_front();
+    lock.unlock();
+    {
+      std::lock_guard<std::mutex> g(mu);
+      busy = true;
+    }
+    run(job);
+    {
+      std::lock_guard<std::mutex> g(mu);
+      busy = false;
+    }
+    lock.lock();
+  }
+  return !quit_;
+}
 
 double steady_s()
 {
@@ -299,33 +346,8 @@ Model::Model(std::function<void()> on_change, std::chrono::milliseconds period,
 
 Model::~Model()
 {
-  {
-    std::lock_guard<std::mutex> lock(qmu_);
-    quit_ = true;
-  }
-  cv_.notify_one();
+  jobs_.quit();
   thread_.join();
-}
-
-void Model::post(std::function<void()> job)
-{
-  {
-    std::lock_guard<std::mutex> lock(qmu_);
-    jobs_.push_back(std::move(job));
-  }
-  cv_.notify_one();
-}
-
-void Model::event(const std::string &text)
-{
-  char stamp[16];
-  const std::time_t now = std::time(nullptr);
-  std::strftime(stamp, sizeof stamp, "%H:%M:%S ", std::localtime(&now)); // worker thread only
-  std::lock_guard<std::mutex> lock(mu_);
-  snap_.events.push_back(stamp + text);
-  if (snap_.events.size() > kEvents) {
-    snap_.events.pop_front();
-  }
 }
 
 // Runs one step of work and turns its failure into an event: a refused request leaves the
@@ -356,29 +378,11 @@ void Model::guarded(const std::function<void()> &job)
 
 void Model::worker()
 {
-  std::unique_lock<std::mutex> lock(qmu_);
-  while (!quit_) {
-    cv_.wait_for(lock, period_, [this] { return quit_ || !jobs_.empty(); });
-    while (!jobs_.empty() && !quit_) {
-      auto job = std::move(jobs_.front());
-      jobs_.pop_front();
-      lock.unlock();
-      {
-        std::lock_guard<std::mutex> g(mu_);
-        snap_.busy = true;
-      }
-      on_change_();
-      guarded(job);
-      {
-        std::lock_guard<std::mutex> g(mu_);
-        snap_.busy = false;
-      }
-      lock.lock();
-    }
-    if (quit_) {
-      break;
-    }
-    lock.unlock();
+  const auto run = [this](const std::function<void()> &job) {
+    on_change_();
+    guarded(job);
+  };
+  while (jobs_.drain(period_, mu_, snap_.busy, run)) {
     if (want_ && !svc_.is_open() && std::chrono::steady_clock::now() - tried_ >= retry_) {
       guarded([this] { reconnect(); });
     }
@@ -386,7 +390,6 @@ void Model::worker()
       guarded([this] { poll(); });
     }
     on_change_();
-    lock.lock();
   }
 }
 
@@ -451,9 +454,7 @@ void Model::poll()
     try {
       fetch_start_capture();
     } catch (const ServiceError &e) { // e.g. a restarted runner: the id is gone
-      cap_id_ = -1;
-      cap_from_ = 0;
-      captured_.clear();
+      forget_start_capture();
       event("capture lost, polling instead: " + why(e));
     }
   }
@@ -474,14 +475,9 @@ void Model::poll()
     const bool captured =
         cap_id_ >= 0 && std::find(captured_.begin(), captured_.end(), v.name) != captured_.end();
     if (state == "RUNNING" && !captured) {
-      add_sample(v.name, snap_.t, v.value);
+      append(snap_.history[v.name], snap_.t, v.value, kHistory);
     }
   }
-}
-
-void Model::add_sample(const std::string &name, double t, double v)
-{
-  append(snap_.history[name], t, v);
 }
 
 // The rows the start capture recorded since the last fetch. When it has finished with nothing
@@ -575,6 +571,11 @@ void Model::free_start_capture()
     } catch (const ServiceError &) {
     }
   }
+  forget_start_capture();
+}
+
+void Model::forget_start_capture()
+{
   cap_id_ = -1;
   cap_from_ = 0;
   captured_.clear();
@@ -633,22 +634,32 @@ void Model::reconnect()
     std::lock_guard<std::mutex> lock(mu_);
     snap_.connected = true;
     snap_.reconnecting = false;
-    snap_.scenarios = files.at("scenarios").get<std::vector<std::string>>();
-    snap_.fmus = files.at("fmus").get<std::vector<std::string>>();
+    set_files(files);
   }
   event("reconnected to " + address);
 }
 
+void Model::clear_snapshot(std::string address)
+{
+  auto events = std::move(snap_.events);
+  snap_ = Snapshot{};
+  snap_.address = std::move(address);
+  snap_.events = std::move(events);
+}
+
+void Model::set_files(const json &files)
+{
+  snap_.scenarios = files.at("scenarios").get<std::vector<std::string>>();
+  snap_.fmus = files.at("fmus").get<std::vector<std::string>>();
+}
+
 void Model::connect(std::string address)
 {
-  post([this, address] {
+  jobs_.post([this, address] {
     want_ = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      auto events = std::move(snap_.events);
-      snap_ = Snapshot{};
-      snap_.address = address;
-      snap_.events = std::move(events);
+      clear_snapshot(address);
     }
     try {
       svc_.connect(address);
@@ -673,26 +684,19 @@ void Model::connect(std::string address)
     want_ = true;
     event("connected to " + address);
     std::lock_guard<std::mutex> lock(mu_);
-    snap_.scenarios = files.at("scenarios").get<std::vector<std::string>>();
-    snap_.fmus = files.at("fmus").get<std::vector<std::string>>();
+    set_files(files);
   });
 }
 
 void Model::disconnect()
 {
-  post([this] {
+  jobs_.post([this] {
     want_ = false;
     svc_.close();
-    cap_id_ = -1;
-    cap_from_ = 0;
-    captured_.clear();
+    forget_start_capture();
     {
       std::lock_guard<std::mutex> lock(mu_);
-      auto events = std::move(snap_.events);
-      std::string address = std::move(snap_.address);
-      snap_ = Snapshot{};
-      snap_.address = std::move(address);
-      snap_.events = std::move(events);
+      clear_snapshot(std::move(snap_.address));
     }
     event("disconnected");
   });
@@ -700,17 +704,16 @@ void Model::disconnect()
 
 void Model::refresh_files()
 {
-  post([this] {
+  jobs_.post([this] {
     const json files = svc_.call("files");
     std::lock_guard<std::mutex> lock(mu_);
-    snap_.scenarios = files.at("scenarios").get<std::vector<std::string>>();
-    snap_.fmus = files.at("fmus").get<std::vector<std::string>>();
+    set_files(files);
   });
 }
 
 void Model::describe(std::string path)
 {
-  post([this, path] {
+  jobs_.post([this, path] {
     json reply;
     try {
       reply = svc_.call("describe", {{ends_with(path, ".fmu") ? "fmu" : "scenario", path}});
@@ -772,7 +775,7 @@ void Model::do_load(const std::string &label, const json &args)
 
 void Model::load(std::string path)
 {
-  post([this, path] {
+  jobs_.post([this, path] {
     if (ends_with(path, ".fmu")) {
       do_load(path, {{"toml", str(svc_.call("init", {{"fmu", path}}), "toml")}});
     } else {
@@ -783,12 +786,12 @@ void Model::load(std::string path)
 
 void Model::load_text(std::string label, std::string toml)
 {
-  post([this, label, toml] { do_load(label + " (edited)", {{"toml", toml}}); });
+  jobs_.post([this, label, toml] { do_load(label + " (edited)", {{"toml", toml}}); });
 }
 
 void Model::check(std::string toml)
 {
-  post([this, toml] {
+  jobs_.post([this, toml] {
     try {
       svc_.call("check", {{"toml", toml}});
       note("check: ok, the runner takes it", true);
@@ -800,7 +803,7 @@ void Model::check(std::string toml)
 
 void Model::save(std::string path, std::string toml, bool overwrite)
 {
-  post([this, path, toml, overwrite] {
+  jobs_.post([this, path, toml, overwrite] {
     try {
       svc_.call("save", {{"path", path}, {"toml", toml}, {"overwrite", overwrite}});
     } catch (const ServiceError &e) {
@@ -816,7 +819,7 @@ void Model::save(std::string path, std::string toml, bool overwrite)
 
 void Model::start()
 {
-  post([this] {
+  jobs_.post([this] {
     const std::string st = str(svc_.call("state"), "state");
     if (st == "STOPPED" || st == "FAULT") {
       do_reset();
@@ -833,12 +836,12 @@ void Model::start()
 
 void Model::stop()
 {
-  post([this] { event("stop: " + str(svc_.call("stop"), "state")); });
+  jobs_.post([this] { event("stop: " + str(svc_.call("stop"), "state")); });
 }
 
 void Model::write(std::string name, double value)
 {
-  post([this, name, value] {
+  jobs_.post([this, name, value] {
     svc_.call("write", {{"values", {{name, value}}}});
     setpoints_[name] = {false, value};
     char line[160];
@@ -849,7 +852,7 @@ void Model::write(std::string name, double value)
 
 void Model::signal(json stimulus)
 {
-  post([this, stimulus] {
+  jobs_.post([this, stimulus] {
     svc_.call("signal", {{"stimulus", stimulus}});
     setpoints_[stimulus["input"].get<std::string>()] = {true, stimulus};
     json what = stimulus;
@@ -860,7 +863,7 @@ void Model::signal(json stimulus)
 
 void Model::arm(std::vector<std::string> vars, json start, json stop, double duration)
 {
-  post([this, vars, start, stop, duration] {
+  jobs_.post([this, vars, start, stop, duration] {
     json args = json::object();
     if (!vars.empty()) {
       args["vars"] = vars;
@@ -892,7 +895,7 @@ void Model::arm(std::vector<std::string> vars, json start, json stop, double dur
 
 void Model::stop_capture(int id)
 {
-  post([this, id] {
+  jobs_.post([this, id] {
     svc_.call("capture_stop", {{"id", id}});
     event("capture " + std::to_string(id) + " stopped");
   });
@@ -903,7 +906,7 @@ void Model::stop_capture(int id)
 // since the UI read it (index is no longer id).
 void Model::free_capture(std::size_t index, int id)
 {
-  post([this, index, id] {
+  jobs_.post([this, index, id] {
     bool held;
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -911,7 +914,7 @@ void Model::free_capture(std::size_t index, int id)
       if (index >= all.size() || all[index].id != id) {
         return;
       }
-      held = all[index].state != "lost" && all[index].state != "freed";
+      held = live(all[index]);
       all.erase(all.begin() + static_cast<std::ptrdiff_t>(index));
     }
     if (held) {
@@ -920,17 +923,10 @@ void Model::free_capture(std::size_t index, int id)
   });
 }
 
-void Model::export_csv(std::vector<std::string> names, double t0, double t1)
-{
-  post([this, names, t0, t1, stem = export_stem] {
-    event(write_csv_file(mu_, snap_.history, names, t0, t1, stem, ""));
-  });
-}
-
 void Model::export_csv(std::vector<std::string> names, std::vector<std::vector<Sample>> series,
                        std::string stem)
 {
-  post([this, names, series, stem = stem.empty() ? export_stem : stem] {
+  jobs_.post([this, names, series, stem = stem.empty() ? export_stem : stem] {
     event(write_csv_file(names, series, stem, ""));
   });
 }
@@ -964,12 +960,12 @@ void Model::do_reset()
 
 void Model::reset()
 {
-  post([this] { do_reset(); });
+  jobs_.post([this] { do_reset(); });
 }
 
 void Model::unload()
 {
-  post([this] {
+  jobs_.post([this] {
     const json s = svc_.call("unload").at("summary");
     setpoints_.clear();
     if (str(s, "state") == "IDLE") {

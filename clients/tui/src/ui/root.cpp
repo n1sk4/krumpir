@@ -59,6 +59,23 @@ std::string Fit(const std::string &s, int width)
                                             : s;
 }
 
+Element Hint(const std::string &hint)
+{
+  return hint.empty() ? text("") : text(" " + hint) | color(Color::Yellow);
+}
+
+Element LinkText(bool connected, bool reconnecting)
+{
+  return connected      ? text("  * connected") | color(Color::Green)
+         : reconnecting ? text("  ~ reconnecting") | color(Color::Yellow)
+                        : text("  o disconnected") | color(Color::Red);
+}
+
+void ClampSelected(int &selected, std::size_t n)
+{
+  selected = std::clamp(selected, 0, std::max(0, static_cast<int>(n) - 1));
+}
+
 InputOption OneLine()
 {
   InputOption o;
@@ -81,10 +98,7 @@ namespace
 Element StatusBar(const Snapshot &v)
 {
   Elements e{text(" krumpir-tui ") | bold | inverted, text("  runner "),
-             text(v.address.empty() ? "-" : v.address),
-             v.connected      ? text("  * connected") | color(Color::Green)
-             : v.reconnecting ? text("  ~ reconnecting") | color(Color::Yellow)
-                              : text("  o disconnected") | color(Color::Red)};
+             text(v.address.empty() ? "-" : v.address), LinkText(v.connected, v.reconnecting)};
   const std::string &what = !v.loaded.empty() ? v.loaded : v.fmu;
   if (!what.empty()) {
     e.push_back(text("  | " + what));
@@ -308,9 +322,9 @@ Component Root(Runners runners, Controllers ecus, std::vector<std::string> addre
   });
   auto help = Renderer([s, n = static_cast<int>(runners.size())] {
     const bool runner = s->target < n;
-    static const char *const kTitles[] = {"Load", "Monitor", "Captures"};
-    return KeyHelp(Page(s->tab, runner),
-                   std::string(kTitles[s->tab]) + (runner ? ", runner" : ", controller"));
+    // The tab's name without its F-key: "F2 Monitor" is Monitor.
+    return KeyHelp(Page(s->tab, runner), s->names[static_cast<std::size_t>(s->tab)].substr(3) +
+                                             (runner ? ", runner" : ", controller"));
   });
   return CatchEvent(Modal(root, help, &s->help), [s, quit, root](const Event &e) {
     if (s->help) { // the help gets the keys; Esc or ? closes it

@@ -19,11 +19,6 @@ int NameWidth(int pane_width, int other_columns)
   return std::clamp(pane_width - 4 - other_columns, 8, 40);
 }
 
-} // namespace krumpir
-
-namespace krumpir
-{
-
 namespace
 {
 

@@ -8,8 +8,21 @@
 #include <set>
 #include <sstream>
 
+#include "service.hpp"
+
 namespace krumpir
 {
+
+bool parse_number(const std::string &s, double *out)
+{
+  const char *p = s.c_str();
+  char *end = nullptr;
+  *out = std::strtod(p, &end);
+  while (end != nullptr && *end == ' ') {
+    end++;
+  }
+  return end != p && end != nullptr && *end == '\0' && std::isfinite(*out);
+}
 
 namespace
 {
@@ -33,27 +46,10 @@ bool uses(const std::string &kind, const std::string &key)
   return false;
 }
 
-std::string str(const json &j, const char *key)
-{
-  const auto it = j.find(key);
-  return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
-}
-
 std::string num(const json &j, const char *key, const std::string &otherwise)
 {
   const auto it = j.find(key);
   return it != j.end() && it->is_number() ? format_number(it->get<double>()) : otherwise;
-}
-
-bool parse_number(const std::string &s, double *out)
-{
-  const char *p = s.c_str();
-  char *end = nullptr;
-  *out = std::strtod(p, &end);
-  while (end != nullptr && *end == ' ') {
-    end++;
-  }
-  return end != p && end != nullptr && *end == '\0' && std::isfinite(*out);
 }
 
 // A typed number as TOML writes it (strtod takes forms TOML does not, e.g. ".5").

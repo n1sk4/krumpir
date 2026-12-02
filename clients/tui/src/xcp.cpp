@@ -59,6 +59,34 @@ template <class T> void put(std::vector<std::uint8_t> &out, double v)
   out.insert(out.end(), b, b + sizeof x);
 }
 
+// Calls f with a value of the C type of a format letter, so one generic lambda reads or writes
+// any of them. Anything else is taken as a double, as Symbol::elem_size does.
+template <class F> void with_type(char fmt, F f)
+{
+  switch (fmt) {
+  case 'B':
+    return f(std::uint8_t{});
+  case 'b':
+    return f(std::int8_t{});
+  case 'H':
+    return f(std::uint16_t{});
+  case 'h':
+    return f(std::int16_t{});
+  case 'I':
+    return f(std::uint32_t{});
+  case 'i':
+    return f(std::int32_t{});
+  case 'Q':
+    return f(std::uint64_t{});
+  case 'q':
+    return f(std::int64_t{});
+  case 'f':
+    return f(float{});
+  default:
+    return f(double{});
+  }
+}
+
 } // namespace
 
 std::vector<double> decode(const Symbol &s, const std::vector<std::uint8_t> &bytes)
@@ -67,38 +95,7 @@ std::vector<double> decode(const Symbol &s, const std::vector<std::uint8_t> &byt
   const std::size_t n = s.elem_size();
   for (std::size_t k = 0; k + n <= bytes.size() && out.size() < s.count; k += n) {
     const std::uint8_t *p = bytes.data() + k;
-    switch (s.fmt) {
-    case 'B':
-      out.push_back(get<std::uint8_t>(p));
-      break;
-    case 'b':
-      out.push_back(get<std::int8_t>(p));
-      break;
-    case 'H':
-      out.push_back(get<std::uint16_t>(p));
-      break;
-    case 'h':
-      out.push_back(get<std::int16_t>(p));
-      break;
-    case 'I':
-      out.push_back(get<std::uint32_t>(p));
-      break;
-    case 'i':
-      out.push_back(get<std::int32_t>(p));
-      break;
-    case 'Q':
-      out.push_back(get<std::uint64_t>(p));
-      break;
-    case 'q':
-      out.push_back(get<std::int64_t>(p));
-      break;
-    case 'f':
-      out.push_back(get<float>(p));
-      break;
-    default:
-      out.push_back(get<double>(p));
-      break;
-    }
+    with_type(s.fmt, [&](auto t) { out.push_back(get<decltype(t)>(p)); });
   }
   return out;
 }
@@ -110,38 +107,7 @@ std::vector<std::uint8_t> encode(const Symbol &s, const std::vector<double> &v)
   }
   std::vector<std::uint8_t> out;
   for (const double x : v) {
-    switch (s.fmt) {
-    case 'B':
-      put<std::uint8_t>(out, x);
-      break;
-    case 'b':
-      put<std::int8_t>(out, x);
-      break;
-    case 'H':
-      put<std::uint16_t>(out, x);
-      break;
-    case 'h':
-      put<std::int16_t>(out, x);
-      break;
-    case 'I':
-      put<std::uint32_t>(out, x);
-      break;
-    case 'i':
-      put<std::int32_t>(out, x);
-      break;
-    case 'Q':
-      put<std::uint64_t>(out, x);
-      break;
-    case 'q':
-      put<std::int64_t>(out, x);
-      break;
-    case 'f':
-      put<float>(out, x);
-      break;
-    default:
-      put<double>(out, x);
-      break;
-    }
+    with_type(s.fmt, [&](auto t) { put<decltype(t)>(out, x); });
   }
   return out;
 }

@@ -6,6 +6,7 @@
 
 #include <ftxui/component/event.hpp>
 
+#include "form.hpp"
 #include "split.hpp"
 #include "ui.hpp"
 
@@ -115,7 +116,7 @@ Component CapturesTab(Model &m, std::shared_ptr<MonitorLayout> lay)
       return std::string(which) + ": " + f.var + " is not an input or output";
     }
     double v;
-    if (!ParseNumber(f.value, &v)) {
+    if (!parse_number(f.value, &v)) {
       return std::string(which) + ": the value is not a number";
     }
     *out = {{"var", f.var}, {"op", kOps[static_cast<std::size_t>(f.op)]}, {"value", v}};
@@ -129,7 +130,7 @@ Component CapturesTab(Model &m, std::shared_ptr<MonitorLayout> lay)
     }
     double duration = 0;
     if (why.empty() && !s->duration.empty() &&
-        !(ParseNumber(s->duration, &duration) && duration > 0)) {
+        !(parse_number(s->duration, &duration) && duration > 0)) {
       why = "duration: a number of seconds above 0, or empty";
     }
     if (!why.empty()) {
@@ -195,7 +196,7 @@ Component CapturesTab(Model &m, std::shared_ptr<MonitorLayout> lay)
         s->rows.push_back(Format("%3d %-8s %7s %s", c.id, c.state.c_str(),
                                  std::to_string(c.rows_held).c_str(), Fit(What(c), nw).c_str()));
       }
-      s->selected = std::clamp(s->selected, 0, std::max(0, static_cast<int>(s->rows.size()) - 1));
+      ClampSelected(s->selected, s->rows.size());
       const Capture *c =
           v.captures.empty() ? nullptr : &v.captures[static_cast<std::size_t>(s->selected)];
       s->id = c ? c->id : -1;
@@ -211,7 +212,7 @@ Component CapturesTab(Model &m, std::shared_ptr<MonitorLayout> lay)
       return 0;
     });
     return vbox({
-        s->hint.empty() ? text("") : text(" " + s->hint) | color(Color::Yellow),
+        Hint(s->hint),
         split->render(PlotPane(data, s->plot, s->single)),
         events | size(HEIGHT, EQUAL, kEventsRows),
     });

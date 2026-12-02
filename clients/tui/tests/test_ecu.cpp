@@ -13,6 +13,7 @@
 
 #include "a2l.hpp"
 #include "ecu_model.hpp"
+#include "wait.hpp"
 #include "xcp.hpp"
 
 #include <ftxui/component/event.hpp>
@@ -307,17 +308,6 @@ private:
   std::thread thread_;
 };
 
-template <class F> bool eventually(F &&f)
-{
-  for (int i = 0; i < 300; i++) {
-    if (f()) {
-      return true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return false;
-}
-
 } // namespace
 
 TEST_CASE("a2l: symbols, struct members, units, limits, enums")
@@ -457,8 +447,8 @@ TEST_CASE("xcp: connect, read and write a fake ECU")
   CHECK_FALSE(ecu.is_open());
 }
 
-// controllers/demo-controller under a fresh root: kA2l and a description for it.
-static fs::path demo_controller(const fs::path &root)
+// controllers/demo-controller under a fresh root: kA2l and a description for it, as found.
+static Controller demo_controller(const fs::path &root)
 {
   fs::remove_all(root);
   const fs::path dir = root / "controllers" / "demo-controller";
@@ -474,7 +464,7 @@ static fs::path demo_controller(const fs::path &root)
     "request": {"name": "demo_cal_page.request", "start": 1, "stop": 2, "clear": 3},
     "status": {"running": "s_rte.run_applied", "trip": "s_trip"},
     "monitor": ["s_loop.temp", "nope"]})";
-  return dir;
+  return find_controllers(root.generic_string()).at(0);
 }
 
 TEST_CASE("ecu model: status, calibration, requests, watched signals")
@@ -487,13 +477,12 @@ TEST_CASE("ecu model: status, calibration, requests, watched signals")
   fake.set<float>(0x3000, 25.5f);
 
   const fs::path root = fs::temp_directory_path() / "krumpir_test_ecu";
-  const fs::path dir = demo_controller(root);
+  const Controller demo = demo_controller(root);
 
   std::atomic<int> changes{0};
   {
     EcuModel m([&] { changes++; }, std::chrono::milliseconds(10), std::chrono::milliseconds(300));
-    m.scan(root.generic_string());
-    m.open(dir.generic_string());
+    m.open(demo);
     REQUIRE(eventually(
         [&] { return m.view([](const EcuSnapshot &s) { return !s.selected.empty(); }); }));
     m.view([&](const EcuSnapshot &s) {
@@ -565,11 +554,10 @@ TEST_CASE("ecu model: the origin of the history and the DAQ anchor")
   fake.set<std::uint8_t>(0x2004, 1);
   fake.set<std::uint32_t>(0x1000, 0);
   const fs::path root = fs::temp_directory_path() / "krumpir_test_ecu_anchor";
-  const fs::path dir = demo_controller(root);
+  const Controller demo = demo_controller(root);
   {
     EcuModel m([] {}, std::chrono::milliseconds(10), std::chrono::milliseconds(300));
-    m.scan(root.generic_string());
-    m.open(dir.generic_string());
+    m.open(demo);
     REQUIRE(eventually(
         [&] { return m.view([](const EcuSnapshot &s) { return !s.selected.empty(); }); }));
     CHECK(std::isnan(m.view([](const EcuSnapshot &s) { return s.origin; })));
@@ -633,12 +621,11 @@ TEST_CASE("ui monitor: a connected controller's signals are rows of the runner's
   fake.set<std::uint8_t>(0x2004, 1);
   fake.set<std::uint32_t>(0x1000, 0);
   const fs::path root = fs::temp_directory_path() / "krumpir_test_ecu_merged";
-  const fs::path dir = demo_controller(root);
+  const Controller demo = demo_controller(root);
   {
     krumpir::Model runner([] {}, std::chrono::milliseconds(10));
     EcuModel m([] {}, std::chrono::milliseconds(10), std::chrono::milliseconds(300));
-    m.scan(root.generic_string());
-    m.open(dir.generic_string());
+    m.open(demo);
     REQUIRE(eventually(
         [&] { return m.view([](const EcuSnapshot &s) { return !s.selected.empty(); }); }));
     m.connect(fake.address());
@@ -691,12 +678,11 @@ TEST_CASE("ecu model: a lost link is tried again, the history goes on")
   fake.set<std::uint32_t>(0x1000, 0);
   fake.set<float>(0x3000, 25.5f);
   const fs::path root = fs::temp_directory_path() / "krumpir_test_ecu_reconnect";
-  const fs::path dir = demo_controller(root);
+  const Controller demo = demo_controller(root);
   {
     EcuModel m([] {}, std::chrono::milliseconds(10), std::chrono::milliseconds(300),
                std::chrono::milliseconds(20));
-    m.scan(root.generic_string());
-    m.open(dir.generic_string());
+    m.open(demo);
     m.connect(fake.address());
     auto temp = [](const EcuSnapshot &s) {
       const auto it = s.history.find("s_loop.temp");

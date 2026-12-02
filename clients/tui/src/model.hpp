@@ -29,6 +29,9 @@ struct Sample {
   double t, v;
 };
 
+// A sample after the last one of h; the oldest goes past cap.
+void append(std::deque<Sample> &h, double t, double v, std::size_t cap);
+
 // Seconds on the steady clock: the time both models' snapshots share.
 double steady_s();
 
@@ -53,6 +56,30 @@ struct Capture {
       state; // ARMED, RUNNING, FINISHED; "lost" or "freed" (a reset): the runner has it no more
   std::size_t rows_held = 0; // rows fetched so far (history drops the oldest past kHistory)
   std::map<std::string, std::deque<Sample>> history; // per variable, as Snapshot::history
+};
+
+// text, stamped with the time of day, after events (guarded by mu); the oldest goes past max.
+// Worker thread only (std::localtime).
+void push_event(std::mutex &mu, std::deque<std::string> &events, const std::string &text,
+                std::size_t max);
+
+// The commands the UI posts to a model's worker thread, run by it in order.
+class JobQueue
+{
+public:
+  void post(std::function<void()> job);
+  void quit(); // the worker stops after the job it runs
+  bool quitting();
+  // Waits up to `wait` for a job, then runs the queued ones in order, each by run(job) with busy
+  // (guarded by mu) set meanwhile. False once quit.
+  bool drain(std::chrono::milliseconds wait, std::mutex &mu, bool &busy,
+             const std::function<void(const std::function<void()> &)> &run);
+
+private:
+  std::mutex mu_; // guards jobs_ and quit_
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> jobs_;
+  bool quit_ = false;
 };
 
 // What the UI shows. Written by the model's worker, read under Model::view.
@@ -130,17 +157,14 @@ public:
   // Gives snapshot captures[index] back to the runner and drops it from the list; id: its id, so
   // nothing is freed when the list changed in between.
   void free_capture(std::size_t index, int id);
-  // The samples of names with t in [t0, t1] (NaN: all) to a CSV in the current directory; the
-  // event says where. Needs no link.
-  void export_csv(std::vector<std::string> names, double t0, double t1);
-  // Series copied already (series[k] is names[k]'s, sorted by t), as the other export writes them.
-  // stem: the start of the file name, "": export_stem.
+  // Series copied already (series[k] is names[k]'s, sorted by t) to a CSV in the current
+  // directory; the event says where. Needs no link. stem: the start of the file name, "":
+  // export_stem.
   void export_csv(std::vector<std::string> names, std::vector<std::vector<Sample>> series,
                   std::string stem = "");
   std::string export_stem = "runner"; // the start of an export's file name; set before exporting
 
 private:
-  void post(std::function<void()> job);
   void worker();
   void guarded(const std::function<void()> &job);
   void reconnect(); // worker thread
@@ -148,11 +172,13 @@ private:
   void fetch_vars();
   void fetch_start_capture();
   void free_start_capture();   // worker thread
+  void forget_start_capture(); // without freeing it in the runner; worker thread
   void fetch_captures();       // the user's, worker thread
   std::size_t drop_captures(); // the runner freed them (reset, unload); worker thread
-  void add_sample(const std::string &name, double t, double v); // caller holds mu_
-  void do_reset();                                              // worker thread
-  void event(const std::string &text);                          // takes the lock
+  void do_reset();             // worker thread
+  void event(const std::string &text) { push_event(mu_, snap_.events, text, kEvents); }
+  void clear_snapshot(std::string address);    // a fresh one, the events kept; caller holds mu_
+  void set_files(const json &files);           // the runner's `files` reply; caller holds mu_
   void note(const std::string &text, bool ok); // the form's note and an event (takes the lock)
   void do_load(const std::string &label, const json &args); // worker thread
   std::string why(const ServiceError &e) const;             // explain() in the shown state
@@ -172,10 +198,7 @@ private:
   mutable std::mutex mu_; // guards snap_
   Snapshot snap_;
 
-  std::mutex qmu_; // guards jobs_ and quit_
-  std::condition_variable cv_;
-  std::deque<std::function<void()>> jobs_;
-  bool quit_ = false;
+  JobQueue jobs_;
   std::thread thread_; // last: starts after everything above exists
 };
 

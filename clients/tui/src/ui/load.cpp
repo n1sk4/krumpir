@@ -288,9 +288,7 @@ Component LoadTab(Model &m, std::string address, std::function<void()> on_loaded
           s->selected = static_cast<int>(open - s->visible.begin());
         }
       }
-      // The menu sets -1 while the list is empty: clamp from both sides.
-      s->selected =
-          std::clamp(s->selected, 0, std::max(0, static_cast<int>(s->visible.size()) - 1));
+      ClampSelected(s->selected, s->visible.size());
       if (s->path.empty() && !s->visible.empty()) {
         pick();
       }

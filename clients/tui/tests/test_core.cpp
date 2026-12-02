@@ -21,6 +21,7 @@
 #include "model.hpp"
 #include "service.hpp"
 #include "settings.hpp"
+#include "wait.hpp"
 
 using asio::ip::tcp;
 using krumpir::json;
@@ -193,13 +194,7 @@ static void watch(bool capture)
   std::atomic<int> changes{0};
   krumpir::Model m([&] { changes++; }, 10ms);
   auto until = [&](const std::function<bool(const krumpir::Snapshot &)> &cond) {
-    for (int i = 0; i < 300; i++) {
-      if (m.view(cond)) {
-        return true;
-      }
-      std::this_thread::sleep_for(10ms);
-    }
-    return false;
+    return eventually([&] { return m.view(cond); });
   };
 
   m.connect(srv.address());
@@ -248,13 +243,7 @@ TEST_CASE("model: disconnect closes the link and clears what was shown")
   });
   krumpir::Model m([] {}, 10ms);
   auto until = [&](const std::function<bool(const krumpir::Snapshot &)> &cond) {
-    for (int i = 0; i < 300; i++) {
-      if (m.view(cond)) {
-        return true;
-      }
-      std::this_thread::sleep_for(10ms);
-    }
-    return false;
+    return eventually([&] { return m.view(cond); });
   };
   m.connect(srv.address());
   REQUIRE(until([](const krumpir::Snapshot &v) { return v.connected && !v.scenarios.empty(); }));
@@ -275,15 +264,12 @@ TEST_CASE("model: a service busy with another client says so")
   });
   krumpir::Model m([] {}, 10ms);
   m.connect(srv.address());
-  bool told = false;
-  for (int i = 0; i < 300 && !told; i++) {
-    std::this_thread::sleep_for(10ms);
-    told = m.view([](const krumpir::Snapshot &v) {
+  CHECK(eventually([&] {
+    return m.view([](const krumpir::Snapshot &v) {
       return !v.events.empty() && v.events.back().find("cannot connect to") != std::string::npos &&
              v.events.back().find("another client is connected") != std::string::npos;
     });
-  }
-  CHECK(told);
+  }));
   CHECK_FALSE(m.view([](const krumpir::Snapshot &v) { return v.connected; }));
 }
 
@@ -330,9 +316,7 @@ TEST_CASE("model: a second start frees the first capture; a refusal of that is i
     m.connect(srv.address());
     m.start();
     m.start();
-    for (int i = 0; i < 300 && starts() < 2; i++) {
-      std::this_thread::sleep_for(10ms);
-    }
+    eventually([&] { return starts() >= 2; });
   }
   std::lock_guard<std::mutex> lock(mu);
   std::vector<std::string> ops;
@@ -396,13 +380,7 @@ TEST_CASE("model: armed captures are fetched in pages until finished, freed, or 
   });
   krumpir::Model m([] {}, 10ms);
   auto until = [&](const std::function<bool(const krumpir::Snapshot &)> &cond) {
-    for (int i = 0; i < 300; i++) {
-      if (m.view(cond)) {
-        return true;
-      }
-      std::this_thread::sleep_for(10ms);
-    }
-    return false;
+    return eventually([&] { return m.view(cond); });
   };
   auto find = [](const krumpir::Snapshot &v, int id) -> const krumpir::Capture * {
     for (const auto &c : v.captures) {
@@ -532,13 +510,7 @@ TEST_CASE("model: a paced run's t against the steady clock, fresh for each run")
   });
   krumpir::Model m([] {}, 10ms);
   auto until = [&](const std::function<bool(const krumpir::Snapshot &)> &cond) {
-    for (int i = 0; i < 300; i++) {
-      if (m.view(cond)) {
-        return true;
-      }
-      std::this_thread::sleep_for(10ms);
-    }
-    return false;
+    return eventually([&] { return m.view(cond); });
   };
   auto fits = [](const krumpir::ClockFit &c, double offset) {
     return c.paced && std::abs(c.offset - offset) <= c.err + 0.05;
@@ -605,9 +577,7 @@ TEST_CASE("model: write and signal send what the service expects")
     m.connect(srv.address());
     m.write("duty", 0.25);
     m.signal(krumpir::preset("duty", 0, {0.5}));
-    for (int i = 0; i < 300 && !got_signal(); i++) {
-      std::this_thread::sleep_for(10ms);
-    }
+    eventually(got_signal);
   }
   std::lock_guard<std::mutex> lock(mu);
   bool wrote = false, signalled = false;
@@ -660,9 +630,7 @@ TEST_CASE("model: start on a stopped run resets it first")
     krumpir::Model m([] {}, 10ms);
     m.connect(srv.address());
     m.start();
-    for (int i = 0; i < 300 && !has("start"); i++) {
-      std::this_thread::sleep_for(10ms);
-    }
+    eventually([&] { return has("start"); });
     CHECK(m.view([](const krumpir::Snapshot &v) {
       return std::any_of(v.events.begin(), v.events.end(), [](const std::string &e) {
         return e.find("reset: the run of 7 steps") != std::string::npos;
@@ -741,13 +709,7 @@ static void lost_link(int busy, bool restarted)
 
   krumpir::Model m([] {}, 10ms, 50ms);
   auto until = [&](const std::function<bool(const krumpir::Snapshot &)> &cond) {
-    for (int i = 0; i < 300; i++) {
-      if (m.view(cond)) {
-        return true;
-      }
-      std::this_thread::sleep_for(10ms);
-    }
-    return false;
+    return eventually([&] { return m.view(cond); });
   };
   auto x_size = [](const krumpir::Snapshot &v) {
     const auto it = v.history.find("x");
@@ -829,9 +791,7 @@ TEST_CASE("model: after Disconnect a lost link is not tried again")
   });
   krumpir::Model m([] {}, 10ms, 20ms);
   m.connect(srv.address());
-  for (int i = 0; i < 300 && !m.view([](const krumpir::Snapshot &v) { return v.connected; }); i++) {
-    std::this_thread::sleep_for(10ms);
-  }
+  eventually([&] { return m.view([](const krumpir::Snapshot &v) { return v.connected; }); });
   m.disconnect();
   std::this_thread::sleep_for(300ms);
   CHECK(srv.accepted == 1);
@@ -931,15 +891,12 @@ TEST_CASE("csv: the window of a history to a file, never written over")
 TEST_CASE("model: export needs no link; nothing plotted writes nothing")
 {
   krumpir::Model m([] {}, 10ms);
-  m.export_csv({"x"}, NAN, NAN);
-  bool told = false;
-  for (int i = 0; i < 300 && !told; i++) {
-    std::this_thread::sleep_for(10ms);
-    told = m.view([](const krumpir::Snapshot &v) {
+  m.export_csv({"x"}, {{}});
+  CHECK(eventually([&] {
+    return m.view([](const krumpir::Snapshot &v) {
       return !v.events.empty() && v.events.back().find("nothing to export") != std::string::npos;
     });
-  }
-  CHECK(told);
+  }));
 }
 
 TEST_CASE("csv: series copied already to a file")

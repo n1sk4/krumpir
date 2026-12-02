@@ -49,5 +49,7 @@ struct Form {
 
 // The shortest of %.15g / %.17g that reads back exactly.
 std::string format_number(double v);
+// A typed number: what strtod reads, spaces after it allowed, finite. False for anything else.
+bool parse_number(const std::string &s, double *out);
 
 } // namespace krumpir

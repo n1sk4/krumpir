@@ -19,21 +19,11 @@ namespace
 // The text of an edit box: blank while there is no value to start from.
 std::string EditText(double v) { return std::isfinite(v) ? Format("%.6g", v) : std::string(); }
 
-std::string Name(const EcuSnapshot &v)
-{
-  for (const auto &c : v.controllers) {
-    if (c.dir == v.selected) {
-      return c.name;
-    }
-  }
-  return "controller";
-}
+std::string Name(const EcuSnapshot &v) { return v.selected.empty() ? "controller" : v.name; }
 
 Element Link(const EcuSnapshot &v)
 {
-  return hbox({v.connected      ? text("  * connected") | color(Color::Green)
-               : v.reconnecting ? text("  ~ reconnecting") | color(Color::Yellow)
-                                : text("  o disconnected") | color(Color::Red),
+  return hbox({LinkText(v.connected, v.reconnecting),
                text(v.epk.empty() ? "" : "  EPK " + v.epk) | dim,
                text(v.connected ? Format("  rtt %.1f ms", v.rtt_ms) : "") | dim,
                text(v.busy ? "  ..." : "") | dim});
@@ -171,7 +161,7 @@ Component ControllerSetup(EcuModel &ecu, std::shared_ptr<Settings> settings, std
         hbox({text(" " + name + " ") | bold,
               addr->Render() | size(WIDTH, EQUAL, kAddressWidth) | underlined, text(" "),
               connect_btn->Render(), text(" "), disconnect_btn->Render(), link}),
-        s->hint.empty() ? text("") : text(" " + s->hint) | color(Color::Yellow),
+        Hint(s->hint),
         window(text(" Calibration (Enter or Write sends the changed ones) "),
                vbox({gridbox(std::move(rows)), a2l_error,
                      hbox({filler(), write_btn->Render(), text(" "), revert_btn->Render()})})),
@@ -329,7 +319,7 @@ Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay,
                                  val != v.values.end() ? Number(val->second).c_str() : ""));
         s->names.push_back(name);
       }
-      s->selected = std::clamp(s->selected, 0, std::max(0, static_cast<int>(s->rows.size()) - 1));
+      ClampSelected(s->selected, s->rows.size());
       data = Gather(v.history, v.watched, s->plot);
       s->plotted = data.names;
       s->win = data.win;
@@ -370,7 +360,7 @@ Component ControllerMonitor(EcuModel &ecu, std::shared_ptr<MonitorLayout> lay,
     return vbox({
         hbox({header | flex, start->Render(), text(" "), stop->Render(), text(" "), clear->Render(),
               text(" ")}),
-        s->hint.empty() ? text("") : text(" " + s->hint) | color(Color::Yellow),
+        Hint(s->hint),
         split->render(PlotPane(data, s->plot, s->single)),
         events | size(HEIGHT, EQUAL, kEventsRows),
     });

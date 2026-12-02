@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <ctime>
 #include <filesystem>
 #include <fstream>
 
@@ -10,23 +9,6 @@ namespace krumpir
 {
 
 namespace fs = std::filesystem;
-
-namespace
-{
-
-std::string str(const json &j, const char *key)
-{
-  const auto it = j.find(key);
-  return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
-}
-
-double num(const json &j, const char *key)
-{
-  const auto it = j.find(key);
-  return it != j.end() && it->is_number() ? it->get<double>() : 0.0;
-}
-
-} // namespace
 
 std::vector<Controller> find_controllers(const std::string &root)
 {
@@ -63,33 +45,8 @@ EcuModel::EcuModel(std::function<void()> on_change, std::chrono::milliseconds pe
 
 EcuModel::~EcuModel()
 {
-  {
-    std::lock_guard<std::mutex> lock(qmu_);
-    quit_ = true;
-  }
-  cv_.notify_one();
+  jobs_.quit();
   thread_.join();
-}
-
-void EcuModel::post(std::function<void()> job)
-{
-  {
-    std::lock_guard<std::mutex> lock(qmu_);
-    jobs_.push_back(std::move(job));
-  }
-  cv_.notify_one();
-}
-
-void EcuModel::event(const std::string &text)
-{
-  char stamp[16];
-  const std::time_t now = std::time(nullptr);
-  std::strftime(stamp, sizeof stamp, "%H:%M:%S ", std::localtime(&now)); // worker thread only
-  std::lock_guard<std::mutex> lock(mu_);
-  snap_.events.push_back(stamp + text);
-  if (snap_.events.size() > kEvents) {
-    snap_.events.pop_front();
-  }
 }
 
 // A refused command or a bad value leaves the link as it is; a lost link marks it disconnected
@@ -121,35 +78,18 @@ void EcuModel::guarded(const std::function<void()> &job)
 
 void EcuModel::worker()
 {
-  std::unique_lock<std::mutex> lock(qmu_);
-  while (!quit_) {
-    if (ecu_.daq_running()) { // waits on the socket instead: commands wait up to one period
-      lock.unlock();
+  const auto run = [this](const std::function<void()> &job) {
+    on_change_();
+    guarded(job);
+  };
+  while (!jobs_.quitting()) {
+    const bool daq = ecu_.daq_running();
+    if (daq) { // waits on the socket instead: commands wait up to one period
       guarded([this] { take_daq(); });
-      lock.lock();
-    } else {
-      cv_.wait_for(lock, period_, [this] { return quit_ || !jobs_.empty(); });
     }
-    while (!jobs_.empty() && !quit_) {
-      auto job = std::move(jobs_.front());
-      jobs_.pop_front();
-      lock.unlock();
-      {
-        std::lock_guard<std::mutex> g(mu_);
-        snap_.busy = true;
-      }
-      on_change_();
-      guarded(job);
-      {
-        std::lock_guard<std::mutex> g(mu_);
-        snap_.busy = false;
-      }
-      lock.lock();
-    }
-    if (quit_) {
+    if (!jobs_.drain(daq ? std::chrono::milliseconds(0) : period_, mu_, snap_.busy, run)) {
       break;
     }
-    lock.unlock();
     if (want_ && !ecu_.is_open() && std::chrono::steady_clock::now() - tried_ >= retry_) {
       guarded([this] { reconnect(); });
     }
@@ -157,9 +97,7 @@ void EcuModel::worker()
       guarded([this] { poll(); });
     }
     on_change_();
-    lock.lock();
   }
-  lock.unlock();
   ecu_.close();
 }
 
@@ -222,11 +160,7 @@ void EcuModel::poll()
     }
     for (std::size_t k = 0; k < watched.size(); k++) {
       snap_.values[watched[k]] = values[k];
-      auto &h = snap_.history[watched[k]];
-      h.push_back({t, values[k]});
-      if (h.size() > kHistory) {
-        h.pop_front();
-      }
+      append(snap_.history[watched[k]], t, values[k], kHistory);
     }
   }
   if (changed) {
@@ -284,16 +218,9 @@ void EcuModel::take_daq()
   for (const auto &s : samples) {
     const std::string &name = daq_names_.at(s.signal);
     snap_.values[name] = s.v;
-    auto &h = snap_.history[name];
     // ponytail: stored samples keep the anchor they got; one that a lower anchor puts before the
     // last stored is dropped, so the history stays sorted (only while the anchor settles)
-    if (!h.empty() && daq_t0_ + s.t <= h.back().t) {
-      continue;
-    }
-    h.push_back({daq_t0_ + s.t, s.v});
-    if (h.size() > kHistory) {
-      h.pop_front();
-    }
+    append(snap_.history[name], daq_t0_ + s.t, s.v, kHistory);
   }
   if (dt > 0 && !daq_names_.empty()) {
     const double rate = static_cast<double>(samples.size()) / daq_names_.size() / dt;
@@ -302,32 +229,9 @@ void EcuModel::take_daq()
   snap_.daq_lost = ecu_.daq_lost();
 }
 
-void EcuModel::scan(std::string root)
+void EcuModel::open(Controller c)
 {
-  post([this, root] {
-    auto list = find_controllers(root);
-    const std::size_t n = list.size();
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      snap_.controllers = std::move(list);
-    }
-    event("found " + std::to_string(n) + " controller(s) in " + root);
-  });
-}
-
-void EcuModel::open(std::string dir)
-{
-  post([this, dir] {
-    Controller c;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      const auto it = std::find_if(snap_.controllers.begin(), snap_.controllers.end(),
-                                   [&](const Controller &x) { return x.dir == dir; });
-      if (it == snap_.controllers.end()) {
-        throw A2lError("no controller " + dir);
-      }
-      c = *it;
-    }
+  jobs_.post([this, c = std::move(c)] {
     want_ = false; // another controller: not the lost link's
     ecu_.close();
     daq_names_.clear();
@@ -349,11 +253,10 @@ void EcuModel::open(std::string dir)
     {
       std::lock_guard<std::mutex> lock(mu_);
       auto events = std::move(snap_.events);
-      auto controllers = std::move(snap_.controllers);
       snap_ = EcuSnapshot{};
-      snap_.controllers = std::move(controllers);
       snap_.events = std::move(events);
-      snap_.selected = dir;
+      snap_.selected = c.dir;
+      snap_.name = c.name;
       for (const auto &p : c.desc.value("params", json::array())) {
         snap_.params.push_back({str(p, "name"), str(p, "cal"), str(p, "unit"), str(p, "help"),
                                 num(p, "min"), num(p, "max"), num(p, "default")});
@@ -404,7 +307,7 @@ void EcuModel::reconnect()
 
 void EcuModel::connect(std::string address)
 {
-  post([this, address] {
+  jobs_.post([this, address] {
     want_ = false;
     if (a2l_.symbols.empty()) {
       throw A2lError("no A2L loaded");
@@ -439,7 +342,7 @@ void EcuModel::connect(std::string address)
 
 void EcuModel::disconnect()
 {
-  post([this] {
+  jobs_.post([this] {
     want_ = false;
     ecu_.close();
     daq_names_.clear();
@@ -455,7 +358,7 @@ void EcuModel::disconnect()
 
 void EcuModel::write(std::string param, double value)
 {
-  post([this, param, value] {
+  jobs_.post([this, param, value] {
     CalParam p;
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -484,7 +387,7 @@ void EcuModel::write(std::string param, double value)
 
 void EcuModel::request(std::string command)
 {
-  post([this, command] {
+  jobs_.post([this, command] {
     const json req = desc_.value("request", json());
     if (!req.is_object() || !req.contains(command) || !req[command].is_number_unsigned()) {
       throw XcpError("this controller takes no '" + command + "' request");
@@ -501,7 +404,7 @@ void EcuModel::request(std::string command)
 
 void EcuModel::watch(std::vector<std::string> names)
 {
-  post([this, names] {
+  jobs_.post([this, names] {
     {
       std::lock_guard<std::mutex> lock(mu_);
       snap_.watched = names;
@@ -519,15 +422,11 @@ void EcuModel::watch(std::vector<std::string> names)
 
 void EcuModel::export_csv(std::vector<std::string> names, double t0, double t1)
 {
-  post([this, names, t0, t1] {
-    std::string stem = "controller";
+  jobs_.post([this, names, t0, t1] {
+    std::string stem;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      for (const auto &c : snap_.controllers) {
-        if (c.dir == snap_.selected) {
-          stem = c.name;
-        }
-      }
+      stem = snap_.selected.empty() ? "controller" : snap_.name;
     }
     event(write_csv_file(mu_, snap_.history, names, t0, t1, stem, ""));
   });

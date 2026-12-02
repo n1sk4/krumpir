@@ -5,7 +5,6 @@
 #include <map>
 #include <memory>
 #include <string>
-#include <thread>
 
 #include <doctest/doctest.h>
 
@@ -19,6 +18,7 @@
 #include "model.hpp"
 #include "split.hpp"
 #include "ui.hpp"
+#include "wait.hpp"
 
 using namespace ftxui;
 using namespace std::chrono_literals;
@@ -207,10 +207,7 @@ TEST_CASE("ui root: two runners have a card and a page each, on their own model"
 {
   krumpir::Model a{[] {}, 10ms}, b{[] {}, 10ms};
   b.connect("127.0.0.1:1"); // refused, but the address is in its snapshot
-  for (int i = 0; i < 200 && b.view([](const krumpir::Snapshot &v) { return v.address; }).empty();
-       i++) {
-    std::this_thread::sleep_for(10ms);
-  }
+  eventually([&] { return !b.view([](const krumpir::Snapshot &v) { return v.address; }).empty(); });
   auto root = krumpir::ui::Root({{"Runner 1", &a}, {"Runner 2", &b}}, {}, {"a:1", "b:1"}, [] {});
   Screen s = draw(root, 130, 36);
   CHECK(has(s, "Runner 1"));
@@ -320,12 +317,11 @@ TEST_CASE("ui root: F3 lists the runner's captures with state and rows; a opens 
   Rig r;
   r.m.connect(srv.address());
   r.m.arm({"speed"}, {{"var", "speed"}, {"op", ">"}, {"value", 100}}, nullptr, 0);
-  for (int i = 0; i < 300 && !r.m.view([](const krumpir::Snapshot &v) {
-         return !v.captures.empty() && v.captures[0].state == "FINISHED" && !v.vars.empty();
-       });
-       i++) {
-    std::this_thread::sleep_for(10ms);
-  }
+  eventually([&] {
+    return r.m.view([](const krumpir::Snapshot &v) {
+      return !v.captures.empty() && v.captures[0].state == "FINISHED" && !v.vars.empty();
+    });
+  });
   r.root->OnEvent(Event::F3);
   Screen s = draw(r.root, 130, 36);
   CHECK(has(s, " Captures "));

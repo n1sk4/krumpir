@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <iterator>
+#include <tuple>
+#include <utility>
 
 #include <ftxui/component/event.hpp>
 #include <ftxui/dom/canvas.hpp>
 
+#include "form.hpp"
 #include "ui.hpp"
 
 namespace krumpir::ui
@@ -56,9 +58,8 @@ std::string Readout(const Cursors &k, double va, double vb)
   return r;
 }
 
-// One variable's samples over [t0, t1] (shared by the stacked plots), scaled to the box.
-Element Plot(const std::string &name, const std::vector<Sample> &h, double t0, double t1,
-             Color colour, const Cursors &k, const std::string &readout)
+// The least and greatest finite value of h; lo > hi when there is none.
+std::pair<double, double> Range(const std::vector<Sample> &h)
 {
   double lo = INFINITY, hi = -INFINITY;
   for (const auto &p : h) {
@@ -67,6 +68,29 @@ Element Plot(const std::string &name, const std::vector<Sample> &h, double t0, d
       hi = std::max(hi, p.v);
     }
   }
+  return {lo, hi};
+}
+
+// The samples of h as a line, t0..t1 across the canvas and base..base + span up it. A sample that
+// is not finite breaks the line.
+void DrawSeries(Canvas &c, const std::vector<Sample> &h, double t0, double t1, double base,
+                double span, Color colour)
+{
+  const double w = c.width() - 1, ht = c.height() - 1;
+  auto x = [&](double t) { return static_cast<int>((t - t0) / (t1 - t0) * w); };
+  auto y = [&](double v) { return static_cast<int>((1.0 - (v - base) / span) * ht); };
+  for (std::size_t i = 1; i < h.size(); i++) {
+    if (std::isfinite(h[i - 1].v) && std::isfinite(h[i].v)) {
+      c.DrawPointLine(x(h[i - 1].t), y(h[i - 1].v), x(h[i].t), y(h[i].v), colour);
+    }
+  }
+}
+
+// One variable's samples over [t0, t1] (shared by the stacked plots), scaled to the box.
+Element Plot(const std::string &name, const std::vector<Sample> &h, double t0, double t1,
+             Color colour, const Cursors &k, const std::string &readout)
+{
+  auto [lo, hi] = Range(h);
   auto title = hbox({text(name) | bold | color(colour), text(readout)});
   if (h.size() < 2 || !(lo <= hi) || !(t1 > t0)) {
     return vbox({title, text(h.empty() ? "samples come in while it runs" : "not enough samples") |
@@ -77,15 +101,8 @@ Element Plot(const std::string &name, const std::vector<Sample> &h, double t0, d
     lo -= 1;
     hi += 1;
   }
-  auto plot = canvas([h, lo, hi, t0, t1, colour, k](Canvas &c) {
-    const double w = c.width() - 1, ht = c.height() - 1;
-    auto x = [&](double t) { return static_cast<int>((t - t0) / (t1 - t0) * w); };
-    auto y = [&](double v) { return static_cast<int>((hi - v) / (hi - lo) * ht); };
-    for (std::size_t i = 1; i < h.size(); i++) {
-      if (std::isfinite(h[i - 1].v) && std::isfinite(h[i].v)) {
-        c.DrawPointLine(x(h[i - 1].t), y(h[i - 1].v), x(h[i].t), y(h[i].v), colour);
-      }
-    }
+  auto plot = canvas([h, lo = lo, hi = hi, t0, t1, colour, k](Canvas &c) {
+    DrawSeries(c, h, t0, t1, lo, hi - lo, colour);
     DrawCursors(c, k, t0, t1);
   });
   return vbox({hbox({title, filler(), text("max " + Number(top)) | dim}), plot | flex,
@@ -101,12 +118,7 @@ Element Overlay(const PlotData &d, const Cursors &k)
   std::vector<double> lo(hs.size(), INFINITY), hi(hs.size(), -INFINITY);
   Elements legend;
   for (std::size_t i = 0; i < hs.size(); i++) {
-    for (const auto &p : hs[i]) {
-      if (std::isfinite(p.v)) {
-        lo[i] = std::min(lo[i], p.v);
-        hi[i] = std::max(hi[i], p.v);
-      }
-    }
+    std::tie(lo[i], hi[i]) = Range(hs[i]);
     const Color c = kColors[i % std::size(kColors)];
     legend.push_back(text("-- " + d.names[i]) | bold | color(c));
     legend.push_back(text(lo[i] <= hi[i] ? Format(" %.4g..%.4g", lo[i], hi[i]) : " -") | dim);
@@ -117,22 +129,13 @@ Element Overlay(const PlotData &d, const Cursors &k)
         {hbox(std::move(legend)), text("samples come in while it runs") | dim | center | flex});
   }
   auto plot = canvas([hs, lo, hi, t0, t1, k](Canvas &c) {
-    const double w = c.width() - 1, ht = c.height() - 1;
     for (std::size_t i = 0; i < hs.size(); i++) {
-      const auto &h = hs[i];
       if (!(lo[i] <= hi[i])) {
         continue;
       }
       const double span = hi[i] - lo[i] > 0 ? hi[i] - lo[i] : 1.0;
       const double base = hi[i] - lo[i] > 0 ? lo[i] : lo[i] - 0.5; // flat: centred
-      auto x = [&](double t) { return static_cast<int>((t - t0) / (t1 - t0) * w); };
-      auto y = [&](double v) { return static_cast<int>((1.0 - (v - base) / span) * ht); };
-      const Color col = kColors[i % std::size(kColors)];
-      for (std::size_t j = 1; j < h.size(); j++) {
-        if (std::isfinite(h[j - 1].v) && std::isfinite(h[j].v)) {
-          c.DrawPointLine(x(h[j - 1].t), y(h[j - 1].v), x(h[j].t), y(h[j].v), col);
-        }
-      }
+      DrawSeries(c, hs[i], t0, t1, base, span, kColors[i % std::size(kColors)]);
     }
     DrawCursors(c, k, t0, t1);
   });
@@ -146,8 +149,8 @@ bool Before(const Sample &p, double t) { return p.t < t; }
 std::vector<Sample> Thin(const std::deque<Sample> &h, double t0, double t1)
 {
   auto first = std::lower_bound(h.begin(), h.end(), t0, Before);
-  auto last = std::upper_bound(h.begin(), h.end(), t1,
-                               [](double t, const Sample &p) { return t < p.t; });
+  auto last =
+      std::upper_bound(h.begin(), h.end(), t1, [](double t, const Sample &p) { return t < p.t; });
   if (first != h.begin()) {
     --first;
   }
@@ -274,22 +277,11 @@ bool PlotKeys(const Event &e, PlotState &p)
   return true;
 }
 
-bool ParseNumber(const std::string &s, double *out)
-{
-  const char *p = s.c_str();
-  char *end = nullptr;
-  *out = std::strtod(p, &end);
-  while (end != nullptr && *end == ' ') {
-    end++;
-  }
-  return end != p && end != nullptr && *end == '\0' && std::isfinite(*out);
-}
-
 std::string CheckValue(const std::string &text, double min, double max, double *out)
 {
   const bool limited = std::isfinite(min) && std::isfinite(max);
   double v;
-  if (!ParseNumber(text, &v)) {
+  if (!parse_number(text, &v)) {
     return limited ? Format("'%s' is not a number in %g..%g", text.c_str(), min, max)
                    : std::string("not a number");
   }
@@ -330,10 +322,9 @@ Element PlotPane(const PlotData &d, PlotState &p, bool single)
     if (std::isfinite(v.a) && std::isfinite(v.b)) {
       at += Format("dt %.4f s  ", d.tb - d.ta);
     }
-    plots.push_back(
-        hbox({v.follow ? text(" LIVE") | dim : text(" FROZEN") | bold | color(Color::Yellow),
-              text("  " + at), filler(),
-              text(Format("t %.3f .. %.3f s", d.win.t0, d.win.t1)) | dim}));
+    plots.push_back(hbox(
+        {v.follow ? text(" LIVE") | dim : text(" FROZEN") | bold | color(Color::Yellow),
+         text("  " + at), filler(), text(Format("t %.3f .. %.3f s", d.win.t0, d.win.t1)) | dim}));
   }
   // The plot's own keys in its title, where the eye is: the key bar is full
   const std::string keys = "  +- zoom  <> pan  f freeze  a b cursors  ,. move  0 all ";

@@ -86,8 +86,7 @@ int main(int argc, char **argv)
   krumpir::ui::Controllers cards;
   for (const auto &c : krumpir::find_controllers(repo)) {
     ecus.push_back(std::make_unique<krumpir::EcuModel>(redraw));
-    ecus.back()->scan(repo);
-    ecus.back()->open(c.dir);
+    ecus.back()->open(c);
     cards.emplace_back(c.name, ecus.back().get());
   }
   app.Loop(krumpir::ui::Root(runners, cards, addresses, app.ExitLoopClosure(), settings));
